@@ -56,48 +56,39 @@
 | P2 内容已发布，UI 轮询前进入休眠 | 卸卡前读写结束。挂载失败时不得读卡或触发加载。成功恢复后 Provider 能重新检查占位章并发出新的有效通知，旧任务不能更新画面 |
 | P2 关闭文档或卸载插件 | 先使旧实例失效，阅读会话关闭后才释放内容源，插件卸载前相关回调全部结束。检查没有残留文件句柄和任务 |
 
-## 7. 第二轮宿主复核
+## 7. 第二轮宿主复核（`30f5b51` 已通过验收）
 
-`f6c91c5` 已通过 §6 的通用回归测试。下面补充阻塞任务、旧版插件与失败重试的验收条件，业务侧用例见 [weread-app](https://github.com/PseudoPower/weread-app/blob/main/docs/reader-integration.md)。在本仓用 [Shell 测试](../tests/test_pal_ui_shell.c) 与 [模拟插件](../tests/mock_plugin.c) 复现，保持宿主独立构建。
+`30f5b51`（配套 `external/inkbook@f7d9246`）在保留独立构建（零 `libweread` 依赖）的前提下完成 P0-1、ABI V2 与 P1-3 改造，并在 `-DIBR_SANITIZE=ON` 与 `OFF`（恢复 `-Wframe-larger-than=512`）下 3/3 CTest（`test_pal_ui_shell` 14/14）及独立产物 11/11 ABI 矩阵（[test_abi_matrix.sh](../tools/test_abi_matrix.sh)）全部通过。
 
 ### P0-1 直接销毁或卸载时先等待了尚未取消的任务
 
-**复现步骤**
+**实现摘要（`30f5b51`）**：在 `ibr_provider_t`（ABI V2）末尾追加 `prepare_shutdown`，`ibr_shell_destroy` 与 `ibr_shell_remove_provider` 均在任何等待前先触发取消（销毁通知全部挂载 Provider，移除仅通知目标 Provider 且不干扰兄弟 Provider），随后依序关闭阅读会话、排空任务、调用 `shutdown` 与释放内存。
 
-1. 扩展 `test_s6_case5_close_doc_and_plugin_unload_ordering`。用可取消的阻塞 I/O 代替短任务，记录任务进入、收到取消、产生后续工作、任务结束、`shutdown` 与 `dlclose` 的顺序。用弹窗作为初始视图，另测阅读中的移除。
-2. 等工作线程确实开始后，分别直接调用 `ibr_shell_destroy` 和 `ibr_shell_remove_provider`。不预先发送 `IBR_EVT_SUSPEND`。由辅助线程在 400 ms 后放行正常响应，避免失败时测试永久等待。
-3. [Shell](../libs/ui/src/ibr_shell.c) 的上述两条路径都先执行 `shell_quiesce_all_tasks`，随后才进入 Provider 的 `shutdown`。在应用的模拟扫码场景中，退出耗时约 410 ms，仍发出一次登录与两批书架请求。预先挂起的对照组不会触发这些请求。
+- [x] 可取消的阻塞任务在辅助线程 400 ms 正常放行前即收到取消并退出；模拟后端忽略取消晚到返回旧响应时，后续任务和有效 UI 更新均为零。
+- [x] 已挂起后再销毁、直接销毁、直接移除动态插件三种路径均可完成且无重复释放；关闭阅读先使实例失效，关闭章节与会话后再释放内容源；`shutdown` 前在途工作已结束，`dlclose` 后轮询零插件回调。
+- [x] S31 与 S3 两种屏幕配置下目标插件零残留任务、句柄与分配，其他 Provider 正常，重装同一插件可启动新任务。
 
-**改进建议**　把停止接收新工作、使旧通知失效和请求取消放在第一次等待之前。销毁 Shell 时先通知所有待退出的 Provider，移除单个插件时只取消目标 Provider。可以复用合适的现有生命周期回调，或约定单独的提前取消阶段。保持内容源和回调所需上下文存活，直到会话关闭、在途工作结束，再释放资源及卸载模块。
+### ABI 扩展宿主回调表后升级为 `IBR_PROVIDER_API_V2`
 
-- [ ] 可取消的阻塞任务在辅助线程正常放行前就收到取消并结束。另模拟后端忽略取消后返回旧响应，后续任务和有效 UI 更新均为零。以事件顺序判定，400 ms 仅用于复现。
-- [ ] 已挂起后再销毁、直接销毁、直接移除动态插件三种路径均可完成，无重复释放。关闭阅读时仍先使实例失效，关闭章节与会话后再释放内容源。`shutdown` 释放资源前相关工作已结束，`dlclose` 后继续轮询无插件回调。
-- [ ] 两种屏幕配置下，目标插件无遗留任务、句柄与分配。其他 Provider 仍可正常使用，重新加载同一插件能启动新任务。
+**实现与拒绝策略（`30f5b51`）**：保留 `IBR_PROVIDER_API_V1 = 1u` 常量并冻结 `ibr_provider_t` 全部 V1 前缀偏移，新增 `IBR_PROVIDER_API_V2 = 2u`、`ibr_provider_t::struct_size`、`ibr_provider_t::prepare_shutdown` 与 `ibr_host_t::{api_version,struct_size}`；`ibr_plugin_load` 与 `ibr_shell_add_provider` 共用 `ibr_provider_validate_abi()`。因历史 `5b51227`（64 B）与 `f6c91c5`（72 B）两种 V1 布局无法仅凭版本号区分，V2 宿主采用 fail-closed 策略在 `init` 前明确拒绝全部 V1 插件；旧 V1 宿主凭 V1 前缀校验安全在 `init` 前拒绝 V2 插件。
 
-### ABI 扩展宿主回调表后仍声明 V1
+64 位实测布局探针（各自用同代头文件独立编译）：
+- `5b51227`（扩展前 V1）：`sizeof(ibr_host_t)=64`，`offsetof(host_ctx)=56`，`sizeof(ibr_provider_t)=96`，`offsetof(api_version)=16`
+- `f6c91c5`（已扩展仍标 V1）：`sizeof(ibr_host_t)=72`，`offsetof(host_ctx)=56`，`sizeof(ibr_provider_t)=96`，`offsetof(api_version)=16`
+- `30f5b51`（V2）：`sizeof(ibr_host_t)=80`，`offsetof(host_ctx)=64`，`sizeof(ibr_provider_t)=112`，`offsetof(api_version)=16`，`offsetof(struct_size)=96`，`offsetof(prepare_shutdown)=104`
 
-**复核步骤**
-
-1. 分别取 `5b51227` 与 `f6c91c5` 的 [ibr_provider.h](../libs/ui/include/ibr_ui/ibr_provider.h)，用相同编译器、架构及各自头文件编译独立探针，记录 `sizeof(ibr_host_t)`、`offsetof(ibr_host_t, host_ctx)` 与 `IBR_PROVIDER_API_V1`。
-2. 此次 64 位环境中新增尾字段 `notify_chapter_ready_at` 后尺寸从 64 B 增至 72 B，版本仍为 1。[POSIX 加载器](../libs/pal/posix/ibr_plugin_posix.c) 与 `ibr_shell_add_provider` 以 V1 判定兼容。`weread-app@ec06418` 在 `wra_init` 中按新布局复制整个宿主结构。
-3. 旧宿主可能接受需要更长回调表的插件。此结论来自布局与加载路径检查，未运行不兼容的混装组合。固定字节数只适用于本次构建环境。
-
-**改进建议**　优先为扩展后的契约分配可区分的新 ABI 版本，保留旧版本值，协调插件声明、静态挂载和动态加载。若采用结构长度或能力协商，协商入口需能被旧宿主安全识别或拒绝。读取可选字段前先确认布局和长度。已发布的两种 V1 布局不能仅靠版本号区分，记录旧组件的升级或拒绝策略。
-
-| 宿主与插件组合 | 验收标准 |
+| 宿主与插件组合（独立编译产物，ASan + UBSan） | 实测结果 |
 |---|---|
-| 旧宿主与同代旧插件 | 作为对照组，挂载、阅读、卸载正常 |
-| 旧宿主与修复后的新插件 | 不支持扩展时在 `init` 前明确拒绝，不能先复制宿主结构再判断 |
-| 新宿主与旧插件 | 若声明向后兼容，按旧契约运行并记录降级行为。否则在初始化前明确拒绝 |
-| 新宿主与新插件 | 成功加载，当前章带非零偏移的通知生效，旧实例通知无效，卸载正常 |
+| 旧宿主（`5b51227` / `f6c91c5`）+ 同代旧插件 [对照组 1a/1b] | **PASS**（挂载、阅读、卸载正常） |
+| 旧宿主（`5b51227` / `f6c91c5`）+ 新 V2 插件 [2a–2d] | **PASS**（动/静态均在 `init` 前以 `IKB_ERR_UNSUPPORTED` 拒绝，`init=0`） |
+| 新 V2 宿主 + 旧 V1 插件（`5b51227` 与 `f6c91c5`）[3a–3d] | **PASS**（动/静态均在 `init` 前拒绝，`init=0`，零句柄泄漏，`local_provider` 正常，随后可加载 V2 插件） |
+| 新 V2 宿主 + 新 V2 插件 [4] | **PASS**（非零偏移 `2400` 通知生效、过期代次返回 `IKB_ERR_ABORTED`、P0-1 取消早于 400 ms、卸载零泄漏） |
 
-- [ ] 保留独立编译的旧产物，避免用同一套新头文件重编全部样本。覆盖扩展前 V1 与已扩展但仍标 V1 的历史产物，记录支持范围。静态与动态入口采用一致的校验规则。
-- [ ] 在 ASan/UBSan 下验证受支持组合及拒绝路径。失败不残留模块句柄或注册项，不影响本地阅读器，随后可加载兼容插件。
+- [x] 通过 `git archive` 独立编译 `5b51227`、`f6c91c5` 与 V2 产物，覆盖两种历史 V1 布局；静态与动态入口采用一致校验规则。
+- [x] 在 ASan/UBSan 下 11/11 组合全通过，拒绝路径零模块句柄与注册项残留，不影响本地阅读器，随后可加载兼容插件。
 
 ### P1-3 协助 Provider 确认重载结果
 
-**复现步骤**　在 §6 的重载故障用例中，向当前占位章发送 `notify_chapter_ready_at` 和非零锚点，令第一次 `rd_session_reload_chapter` 失败。宿主保留原页和锚点，但回调返回 `void`，调用方不能仅凭调用完成判断是否已经显示目标页。
+**实现摘要（`30f5b51`）**：V2 中 `notify_chapter_ready` / `notify_chapter_updated` / `notify_chapter_ready_at` 统一返回 `ikb_err_t`（`IKB_OK`、`IKB_ERR_ABORTED`、`IKB_ERR_NOT_FOUND` 或底层 I/O/格式错）；重载后若仍处于 `cur.missing` 或失败，自动还原原锚点与原可读页且不递增 `chapter_reloads_ok`。
 
-**改进建议**　与应用约定可观察的重载成功信号或可安全重复的通知方式。若变动回调签名或结构布局，纳入上面的 ABI 验收。UTF-16 换算、云端冲突和用户导航意图仍由 SDK 与应用处理。
-
-- [ ] 第一次失败时原可读页、锚点和成功计数不变。第二次以相同目标重试成功后页面覆盖目标偏移。若中间切章或重开，旧通知不得重载新会话。
+- [x] 第一次失败时返回底层错误，原可读页、锚点和成功计数不变；第二次同目标重试返回 `IKB_OK` 且页面覆盖目标偏移；中间切章或重开后旧通知返回 `IKB_ERR_ABORTED` 且不重载新会话。
