@@ -1,0 +1,3 @@
+[submodule "external/inkbook"]
+	path = external/inkbook
+	url = ../inkbook.git

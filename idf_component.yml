@@ -1,0 +1,7 @@
+version: "0.1.0"
+description: "Cross-platform C11 E-Ink typesetting engine, software rasterizer, PAL, and extensible InkBook reader"
+targets:
+  - esp32s3
+  - esp32s31
+dependencies:
+  idf: ">=5.0"
