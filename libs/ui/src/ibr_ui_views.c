@@ -104,11 +104,13 @@ static void render_list_toolbar(ibr_shell_t *sh, int32_t *inout_y, int32_t pad) 
 
     uint16_t btn_px = (fb->width >= 480u) ? 16u : 12u;
     const rd_face_t *bface = ibr_resolve_ui_face(&sh->pal.ui_font, btn_px, false);
-    int32_t bar_h = (bface != NULL && bface->line_height > 0)
-                  ? ((int32_t)bface->line_height + 16)
-                  : 36;
-    int32_t y0 = *inout_y;
-    int32_t cur_x = pad;
+    int32_t row_h = (bface != NULL && bface->line_height > 0)
+                  ? ((int32_t)bface->line_height + 14)
+                  : 34;
+    int32_t y0        = *inout_y;
+    int32_t cur_x     = pad;
+    int32_t cur_y     = y0;
+    int32_t max_row_w = (int32_t)fb->width - pad * 2;
 
     for (uint8_t i = 0u; i < total; i++) {
         const char *label = NULL;
@@ -134,11 +136,20 @@ static void render_list_toolbar(ibr_shell_t *sh, int32_t *inout_y, int32_t pad) 
         bool focused = sh->list_focus_toolbar && (sh->list_toolbar_focus == i);
         int32_t tw = (bface != NULL) ? ibr_measure_utf8(bface, label, strlen(label)) : 40;
         int32_t bw = tw + 20;
-        if (cur_x + bw > (int32_t)fb->width - pad) {
-            break;
+        if (max_row_w > 24 && bw > max_row_w) {
+            bw = max_row_w;
         }
-        int32_t by = y0 + 4;
-        int32_t bh = bar_h - 8;
+        if (cur_x > pad && cur_x + bw > (int32_t)fb->width - pad) {
+            /* Wrap onto next toolbar row instead of clipping trailing buttons
+             * (notably the synthetic provider switch button on 480px panels). */
+            if ((cur_y - y0) + row_h * 2 > (int32_t)fb->height / 3) {
+                break;
+            }
+            cur_x = pad;
+            cur_y += row_h;
+        }
+        int32_t by = cur_y + 4;
+        int32_t bh = row_h - 8;
         if (focused || active_sel) {
             ibr_fb_fill_rect(fb, cur_x, by, bw, bh, 0x00u);
         } else {
@@ -147,7 +158,8 @@ static void render_list_toolbar(ibr_shell_t *sh, int32_t *inout_y, int32_t pad) 
         }
         if (bface != NULL) {
             int32_t base_y = by + (bh - (int32_t)bface->line_height) / 2 + (int32_t)bface->ascent;
-            (void)ibr_fb_draw_utf8_clipped(fb, bface, cur_x + 10, base_y, tw + 4,
+            int32_t text_w = (bw > 20) ? (bw - 16) : (bw - 4);
+            (void)ibr_fb_draw_utf8_clipped(fb, bface, cur_x + 10, base_y, text_w,
                                            label, strlen(label), focused,
                                            (focused || active_sel) ? 0xFFu : 0x00u);
         }
@@ -167,8 +179,9 @@ static void render_list_toolbar(ibr_shell_t *sh, int32_t *inout_y, int32_t pad) 
         sh->list_toolbar_focus = (uint8_t)(sh->hit_toolbar_count - 1u);
     }
 
-    ibr_fb_fill_rect(fb, 0, y0 + bar_h - 1, (int32_t)fb->width, 1, 0x99u);
-    *inout_y = y0 + bar_h;
+    int32_t total_h = (cur_y - y0) + row_h;
+    ibr_fb_fill_rect(fb, 0, y0 + total_h - 1, (int32_t)fb->width, 1, 0x99u);
+    *inout_y = y0 + total_h;
 }
 
 static void render_list_card_row(ibr_shell_t *sh, int32_t rx, int32_t ry,

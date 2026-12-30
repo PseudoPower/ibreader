@@ -1460,6 +1460,165 @@ static void test_toolbar_zero_div_list_isolation_and_corrupt_open_recovery(void)
     ibr_pal_posix_destroy(pal_p);
 }
 
+/* -------------------------------------------------------------------------
+ * 7. Narrow 480x800 (ESP32-S3 397) 25px Font Toolbar Wrapping Regression
+ * ------------------------------------------------------------------------- */
+static int16_t wide25_measure(void *ctx, uint32_t cp) {
+    (void)ctx;
+    return (cp < 0x80u) ? 14 : 25;
+}
+
+static bool wide25_glyph(void *ctx, uint32_t cp, rd_glyph_t *out) {
+    (void)ctx;
+    static const uint8_t dot[4] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+    memset(out, 0, sizeof(*out));
+    out->width     = 2u;
+    out->height    = 2u;
+    out->stride    = 2u;
+    out->bearing_x = 1;
+    out->bearing_y = 14;
+    out->advance   = wide25_measure(NULL, cp);
+    out->bitmap    = dot;
+    out->is_a8     = 1u;
+    return true;
+}
+
+static const rd_face_t *wide25_resolve(void *ctx, const rd_text_style_t *style) {
+    (void)style;
+    return (const rd_face_t *)ctx;
+}
+
+typedef struct {
+    const char              *heading;
+    const ibr_action_item_t *toolbar;
+    uint8_t                  toolbar_cnt;
+    uint32_t                 last_action;
+} narrow_prov_ctx_t;
+
+static ikb_err_t narrow_prov_init(void **out, const ibr_host_t *host) {
+    (void)host;
+    narrow_prov_ctx_t *p = (narrow_prov_ctx_t *)calloc(1u, sizeof(*p));
+    if (p == NULL) return IKB_ERR_NOMEM;
+    *out = p;
+    return IKB_OK;
+}
+
+static void narrow_prov_shutdown(void *ctx) { free(ctx); }
+
+static bool narrow_prov_get_item(void *ctx, uint32_t idx, ibr_list_item_t *out) {
+    (void)ctx;
+    if (idx > 0u) return false;
+    out->title = "示例书籍";
+    return true;
+}
+
+static ikb_err_t narrow_prov_describe(void *raw, ibr_view_desc_t *out) {
+    narrow_prov_ctx_t *p = (narrow_prov_ctx_t *)raw;
+    memset(out, 0, sizeof(*out));
+    out->kind                 = IBR_VIEW_LIST;
+    out->list.heading         = p->heading ? p->heading : "书架";
+    out->list.item_count      = 1u;
+    out->list.with_covers     = true;
+    out->list.get_item        = narrow_prov_get_item;
+    out->list.toolbar_actions = p->toolbar;
+    out->list.toolbar_count   = p->toolbar_cnt;
+    return IKB_OK;
+}
+
+static ikb_err_t narrow_prov_action(void *raw, uint32_t act) {
+    ((narrow_prov_ctx_t *)raw)->last_action = act;
+    return IKB_OK;
+}
+
+static const ibr_provider_t k_narrow_prov_a = {
+    "p_a", "微信读书", IBR_PROVIDER_API_V1,
+    narrow_prov_init, NULL, NULL, narrow_prov_shutdown,
+    narrow_prov_describe, NULL, narrow_prov_action, NULL, NULL
+};
+static const ibr_provider_t k_narrow_prov_b = {
+    "p_b", "本地书库", IBR_PROVIDER_API_V1,
+    narrow_prov_init, NULL, NULL, narrow_prov_shutdown,
+    narrow_prov_describe, NULL, narrow_prov_action, NULL, NULL
+};
+
+static void test_narrow_480_toolbar_wraps_provider_switch(void) {
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S3);
+
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    /* Simulate 397-reader's 25px minimum flash fontpack UI face */
+    rd_face_t face25;
+    memset(&face25, 0, sizeof(face25));
+    face25.size_px         = 25u;
+    face25.line_height     = 30;
+    face25.ascent          = 24;
+    face25.em_width        = 25;
+    face25.measure_advance = wide25_measure;
+    face25.get_glyph       = wide25_glyph;
+    pal.ui_font.resolve    = wide25_resolve;
+    pal.ui_font.ctx        = &face25;
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal = &pal;
+
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    static const ibr_action_item_t k_four_btns[4] = {
+        { 1u, "刷新",      false },
+        { 2u, "目录/离线", false },
+        { 3u, "同步进度",  false },
+        { 4u, "账号",      false }
+    };
+    void *ctx_a = NULL;
+    void *ctx_b = NULL;
+    CHECK(ibr_shell_add_provider(shell, &k_narrow_prov_a, &ctx_a) == IKB_OK);
+    CHECK(ibr_shell_add_provider(shell, &k_narrow_prov_b, &ctx_b) == IKB_OK);
+    ((narrow_prov_ctx_t *)ctx_a)->heading     = "微信读书 · 书架";
+    ((narrow_prov_ctx_t *)ctx_a)->toolbar     = k_four_btns;
+    ((narrow_prov_ctx_t *)ctx_a)->toolbar_cnt = 4u;
+    ((narrow_prov_ctx_t *)ctx_b)->heading     = "本地书库";
+
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+
+    ibr_shell_stats_t st;
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.active_provider_index == 0u);
+
+    /* Toolbar navigation: MENU focuses btn 0 ("刷新"), 4x NEXT MUST reach
+     * wrapped row-2 synthetic btn 4 ("书源 1/2"), and SELECT switches to provider 1! */
+    ibr_event_t ev = { IBR_EVT_KEY, IBR_KEY_MENU, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    ev.key = IBR_KEY_NEXT;
+    for (int i = 0; i < 4; i++) {
+        CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    }
+    ev.key = IBR_KEY_SELECT;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.active_provider_index == 1u);
+
+    /* Switch back via tap on row-2 wrapped button after returning to provider 0 */
+    ev.key = IBR_KEY_HOME;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.active_provider_index == 0u);
+
+    /* Tap inside row 2 left side (top_bar=46, row1=44 -> row2 y~[94..130], x=40) */
+    ibr_event_t tap = { IBR_EVT_TAP, IBR_KEY_NONE, 40, 110 };
+    CHECK(ibr_shell_handle_event(shell, &tap, NULL) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.active_provider_index == 1u);
+
+    ibr_shell_destroy(shell);
+    ibr_pal_posix_destroy(pal_p);
+}
+
 int main(void) {
     printf("Running ibreader PAL, 5-View UI Shell, and Local Provider test suite...\n");
     RUN_TEST(test_pal_posix_quota_fs_and_scoped_recovery);
@@ -1468,6 +1627,7 @@ int main(void) {
     RUN_TEST(test_doc_generation_and_reload_fault_injection);
     RUN_TEST(test_suspend_resume_and_dynamic_plugin_unload);
     RUN_TEST(test_toolbar_zero_div_list_isolation_and_corrupt_open_recovery);
+    RUN_TEST(test_narrow_480_toolbar_wraps_provider_switch);
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "FAILED: %d / %d test groups failed\n", g_tests_failed, g_tests_run);
