@@ -120,6 +120,9 @@ typedef struct {
     void           (*notify_chapter_updated)(void *host_ctx, uint64_t doc_generation,
                                              uint32_t chapter_uid);
     void            *host_ctx;
+    void           (*notify_chapter_ready_at)(void *host_ctx, uint64_t doc_generation,
+                                              uint32_t chapter_uid,
+                                              uint32_t text_offset);
 } ibr_host_t;
 
 typedef struct ibr_provider {

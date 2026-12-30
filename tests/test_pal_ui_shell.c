@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ibr_pal/ibr_pal_posix.h"
@@ -1619,6 +1620,1278 @@ static void test_narrow_480_toolbar_wraps_provider_switch(void) {
     ibr_pal_posix_destroy(pal_p);
 }
 
+/* -------------------------------------------------------------------------
+ * 8. Host Regression Suite (`docs/architecture.md` §6 Cases 1-5)
+ *    Verified across BOTH S31 (684x1216 I4) AND S3 (480x800 I1) profiles
+ *    using a generic mock provider (zero libweread dependency).
+ * ------------------------------------------------------------------------- */
+static const char *s6_profile_name(ibr_hw_profile_t prof) {
+    return (prof == IBR_PROFILE_S31) ? "S31(684x1216 I4)" : "S3(480x800 I1)";
+}
+
+static void s6_log_state(const char *case_tag, ibr_hw_profile_t prof,
+                         const char *step, const ibr_shell_t *shell) {
+    ibr_shell_stats_t st;
+    ibr_shell_get_stats(shell, &st);
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    uint32_t ch_uid  = 0u;
+    uint32_t txt_off = 0u;
+    uint32_t missing = 0u;
+    if (sess != NULL) {
+        rd_position_t pos;
+        if (rd_session_get_position(sess, &pos) == IKB_OK) {
+            ch_uid  = pos.chapter_uid;
+            txt_off = pos.text_offset;
+        }
+        missing = sess->cur.missing ? 1u : 0u;
+    }
+    printf("    [%s | %s | %s] doc_gen=%llu ch_uid=%u text_off=%u missing=%u "
+           "reloads_ok=%u reloads_fail=%u stale_drop=%u\n",
+           case_tag, s6_profile_name(prof), step,
+           (unsigned long long)st.active_doc_generation,
+           (unsigned)ch_uid, (unsigned)txt_off, (unsigned)missing,
+           (unsigned)st.chapter_reloads_ok, (unsigned)st.chapter_reloads_failed,
+           (unsigned)st.stale_notifications_dropped);
+}
+
+typedef struct {
+    ibr_pal_fs_t orig;
+    bool         fail_reattach;
+    uint32_t     open_read_calls;
+    uint32_t     reattach_calls;
+} s6_fs_wrap_t;
+
+static ikb_err_t s6_wrap_open_read(void *ctx, const char *path, ikb_io_t *out_io) {
+    s6_fs_wrap_t *w = (s6_fs_wrap_t *)ctx;
+    w->open_read_calls++;
+    return w->orig.open_read(w->orig.ctx, path, out_io);
+}
+
+static void s6_wrap_close_io(void *ctx, ikb_io_t *io) {
+    s6_fs_wrap_t *w = (s6_fs_wrap_t *)ctx;
+    w->orig.close_io(w->orig.ctx, io);
+}
+
+static void s6_wrap_detach_all(void *ctx) {
+    s6_fs_wrap_t *w = (s6_fs_wrap_t *)ctx;
+    w->orig.detach_all(w->orig.ctx);
+}
+
+static ikb_err_t s6_wrap_reattach_all(void *ctx) {
+    s6_fs_wrap_t *w = (s6_fs_wrap_t *)ctx;
+    w->reattach_calls++;
+    if (w->fail_reattach) {
+        return IKB_ERR_IO;
+    }
+    return w->orig.reattach_all(w->orig.ctx);
+}
+
+static ikb_err_t s6_wrap_atomic_write(void *ctx, const char *path,
+                                      const void *data, size_t len) {
+    s6_fs_wrap_t *w = (s6_fs_wrap_t *)ctx;
+    return w->orig.atomic_write(w->orig.ctx, path, data, len);
+}
+
+static ikb_err_t s6_wrap_recover_dir(void *ctx, const char *dir_path) {
+    s6_fs_wrap_t *w = (s6_fs_wrap_t *)ctx;
+    return w->orig.recover_dir(w->orig.ctx, dir_path);
+}
+
+static ikb_err_t s6_wrap_list_dir(void *ctx, const char *dir_path,
+                                  ibr_fs_dir_cb cb, void *cb_ctx) {
+    s6_fs_wrap_t *w = (s6_fs_wrap_t *)ctx;
+    return w->orig.list_dir(w->orig.ctx, dir_path, cb, cb_ctx);
+}
+
+static bool s6_wrap_is_subpath(void *ctx, const char *candidate_path,
+                               const char *root_dir) {
+    s6_fs_wrap_t *w = (s6_fs_wrap_t *)ctx;
+    return w->orig.is_subpath(w->orig.ctx, candidate_path, root_dir);
+}
+
+static void s6_install_fs_wrap(ibr_pal_t *pal, s6_fs_wrap_t *wrap) {
+    memset(wrap, 0, sizeof(*wrap));
+    wrap->orig             = pal->fs;
+    pal->fs.open_read      = s6_wrap_open_read;
+    pal->fs.close_io       = s6_wrap_close_io;
+    pal->fs.detach_all     = s6_wrap_detach_all;
+    pal->fs.reattach_all   = s6_wrap_reattach_all;
+    pal->fs.atomic_write   = s6_wrap_atomic_write;
+    pal->fs.recover_dir    = s6_wrap_recover_dir;
+    pal->fs.list_dir       = s6_wrap_list_dir;
+    pal->fs.is_subpath     = s6_wrap_is_subpath;
+    pal->fs.ctx            = wrap;
+}
+
+enum {
+    S6_EV_CLOSE_CHAPTER = 1,
+    S6_EV_ON_CLOSE_DOC  = 2,
+    S6_EV_SHUTDOWN      = 3
+};
+
+typedef struct {
+    uint64_t doc_gen;
+    uint32_t suspend_epoch;
+    uint32_t chapter_uid;
+    bool     use_offset;
+    uint32_t text_offset;
+} s6_pending_notif_t;
+
+typedef struct s6_prov_ctx_s s6_prov_ctx_t;
+
+typedef struct {
+    s6_prov_ctx_t *prov;
+    uint64_t       captured_gen;
+    uint32_t       captured_epoch;
+    uint32_t       chapter_index;
+    uint32_t       chapter_uid;
+} s6_io_job_t;
+
+struct s6_prov_ctx_s {
+    ibr_host_t          host;
+    ibr_shell_t        *shell_ref;
+    uint32_t            uids[3];
+    char                paths[3][640];
+    bool                ch_ready[3];
+    bool                ch_fail_open[3];
+    char                publish_text_102[128];
+    bool                in_reader;
+    uint32_t            init_uid;
+    uint32_t            init_offset;
+    uint64_t            prov_token;
+    uint64_t            opened_gen;
+
+    /* Optional registered book metadata handle to verify detach/reattach */
+    char                meta_path[640];
+    ikb_io_t            meta_io;
+    bool                meta_io_open;
+
+    /* Counters & state */
+    uint32_t            open_chapter_calls;
+    uint32_t            close_chapter_calls;
+    uint32_t            live_chapter_handles;
+    uint32_t            missing_events;
+    uint32_t            waiting_missing_uid;
+    uint32_t            download_count;
+    uint32_t            pos_changed_calls;
+    rd_position_t       last_pos;
+    uint32_t            last_page_idx;
+    uint32_t            last_page_cnt;
+    uint32_t            suspend_calls;
+    uint32_t            resume_calls;
+    uint32_t            suspend_epoch;
+
+    /* Behavior switches */
+    bool                auto_queue_io_on_missing;
+    bool                io_job_publishes_only;
+    bool                resume_checks_placeholder;
+    bool                resume_use_ready_at;
+    uint32_t            resume_ready_at_offset;
+
+    /* Pending completion queue for poll/suspend tests */
+    pthread_mutex_t     q_lock;
+    s6_pending_notif_t  pending[8];
+    uint32_t            pending_count;
+    uint32_t            pre_sleep_dropped;
+    s6_io_job_t         jobs[8];
+    uint32_t            job_count;
+
+    /* Teardown ordering verification (Case 5) */
+    bool                track_teardown;
+    bool                emit_stale_in_close_chapter;
+    uint64_t            stale_gen_to_emit;
+    int                 teardown_ev[16];
+    uint64_t            teardown_gen[16];
+    uint32_t            teardown_len;
+    bool                on_close_saw_zero_handles;
+    bool                on_close_saw_null_session;
+    bool                bg_io_done;
+    bool                shutdown_saw_bg_io_done;
+};
+
+static s6_prov_ctx_t *g_s6_prov = NULL;
+
+static uint32_t s6_src_count(void *ctx) {
+    (void)ctx;
+    return 3u;
+}
+
+static ikb_err_t s6_src_meta(void *ctx, uint32_t idx, rd_chapter_meta_t *out) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)ctx;
+    if (idx >= 3u || out == NULL) {
+        return IKB_ERR_NOT_FOUND;
+    }
+    memset(out, 0, sizeof(*out));
+    out->chapter_uid   = p->uids[idx];
+    out->text_raw_size = 4096u;
+    out->missing       = !p->ch_ready[idx];
+    return IKB_OK;
+}
+
+static ikb_err_t s6_src_open(void *ctx, uint32_t idx, ikc_reader_t *out_ch) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)ctx;
+    p->open_chapter_calls++;
+    if (idx >= 3u) {
+        return IKB_ERR_NOT_FOUND;
+    }
+    if (p->ch_fail_open[idx]) {
+        return IKB_ERR_IO;
+    }
+    if (!p->ch_ready[idx]) {
+        return IKB_ERR_NOT_FOUND;
+    }
+    ikb_io_t io;
+    ikb_err_t err = p->host.pal->fs.open_read(p->host.pal->fs.ctx, p->paths[idx], &io);
+    if (err != IKB_OK) {
+        return err;
+    }
+    err = ikc_open(out_ch, &io, NULL);
+    if (err != IKB_OK) {
+        p->host.pal->fs.close_io(p->host.pal->fs.ctx, &io);
+        return err;
+    }
+    p->live_chapter_handles++;
+    return IKB_OK;
+}
+
+static void s6_src_close(void *ctx, uint32_t idx, ikc_reader_t *ch) {
+    (void)idx;
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)ctx;
+    p->close_chapter_calls++;
+    if (p->track_teardown && p->teardown_len < 16u) {
+        p->teardown_ev[p->teardown_len]  = S6_EV_CLOSE_CHAPTER;
+        p->teardown_gen[p->teardown_len] = p->host.active_doc_generation(p->host.host_ctx);
+        p->teardown_len++;
+    }
+    if (p->emit_stale_in_close_chapter) {
+        p->emit_stale_in_close_chapter = false;
+        p->host.notify_chapter_ready(p->host.host_ctx, p->stale_gen_to_emit, 102u);
+    }
+    if (ch != NULL && ch->io.ctx != NULL) {
+        p->host.pal->fs.close_io(p->host.pal->fs.ctx, &ch->io);
+        if (p->live_chapter_handles > 0u) {
+            p->live_chapter_handles--;
+        }
+    }
+}
+
+static void s6_io_worker_job(void *raw) {
+    s6_io_job_t *j = (s6_io_job_t *)raw;
+    s6_prov_ctx_t *p = j->prov;
+    if (p->io_job_publishes_only) {
+        if (j->chapter_index == 1u && p->publish_text_102[0] != '\0') {
+            (void)write_test_ikc_file(p->paths[1], p->uids[1], p->publish_text_102, 160u);
+        }
+        p->ch_ready[j->chapter_index] = true;
+        pthread_mutex_lock(&p->q_lock);
+        if (p->pending_count < 8u) {
+            s6_pending_notif_t *n = &p->pending[p->pending_count++];
+            n->doc_gen       = j->captured_gen;
+            n->suspend_epoch = j->captured_epoch;
+            n->chapter_uid   = j->chapter_uid;
+            n->use_offset    = false;
+            n->text_offset   = 0u;
+        }
+        pthread_mutex_unlock(&p->q_lock);
+        if (p->host.pal != NULL && p->host.pal->input.wake_ui != NULL) {
+            p->host.pal->input.wake_ui(p->host.pal->input.ctx);
+        }
+        return;
+    }
+
+    p->ch_ready[j->chapter_index] = true;
+    p->host.notify_chapter_ready(p->host.host_ctx, j->captured_gen, j->chapter_uid);
+}
+
+static void s6_on_doc_opened(void *doc_ctx, uint64_t doc_gen) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)doc_ctx;
+    p->opened_gen = doc_gen;
+}
+
+static void s6_on_position_changed(void *doc_ctx, uint32_t ch_idx, rd_position_t pos,
+                                   uint32_t page_idx, uint32_t page_cnt, uint32_t delta_sec) {
+    (void)ch_idx;
+    (void)delta_sec;
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)doc_ctx;
+    p->pos_changed_calls++;
+    p->last_pos      = pos;
+    p->last_page_idx = page_idx;
+    p->last_page_cnt = page_cnt;
+    if (p->waiting_missing_uid == pos.chapter_uid) {
+        p->waiting_missing_uid = 0u;
+    }
+}
+
+static void s6_on_missing_chapter(void *doc_ctx, uint32_t ch_idx, uint32_t ch_uid) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)doc_ctx;
+    p->missing_events++;
+    p->waiting_missing_uid = ch_uid;
+    if (p->auto_queue_io_on_missing && p->job_count < 8u) {
+        p->download_count++;
+        s6_io_job_t *j = &p->jobs[p->job_count++];
+        j->prov           = p;
+        j->captured_gen   = p->opened_gen;
+        j->captured_epoch = p->suspend_epoch;
+        j->chapter_index  = ch_idx;
+        j->chapter_uid    = ch_uid;
+        (void)p->host.pal->task.submit_io(p->host.pal->task.ctx, s6_io_worker_job, j);
+    }
+}
+
+static void s6_on_close_doc(void *doc_ctx) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)doc_ctx;
+    p->on_close_saw_zero_handles = (p->live_chapter_handles == 0u);
+    p->on_close_saw_null_session = (p->shell_ref != NULL
+                                    && ibr_shell_reader_session(p->shell_ref) == NULL);
+    if (p->track_teardown && p->teardown_len < 16u) {
+        p->teardown_ev[p->teardown_len]  = S6_EV_ON_CLOSE_DOC;
+        p->teardown_gen[p->teardown_len] = p->host.active_doc_generation(p->host.host_ctx);
+        p->teardown_len++;
+    }
+    p->in_reader           = false;
+    p->waiting_missing_uid = 0u;
+}
+
+static const ibr_doc_hooks_t k_s6_hooks = {
+    s6_on_doc_opened,
+    s6_on_position_changed,
+    s6_on_missing_chapter,
+    NULL,
+    NULL,
+    s6_on_close_doc
+};
+
+static ikb_err_t s6_prov_init(void **out_ctx, const ibr_host_t *host) {
+    s6_prov_ctx_t *p = g_s6_prov;
+    p->host = *host;
+    pthread_mutex_init(&p->q_lock, NULL);
+    if (p->meta_path[0] != '\0') {
+        ikb_err_t err = host->pal->fs.open_read(host->pal->fs.ctx, p->meta_path, &p->meta_io);
+        if (err != IKB_OK) {
+            pthread_mutex_destroy(&p->q_lock);
+            return err;
+        }
+        p->meta_io_open = true;
+    }
+    *out_ctx = p;
+    return IKB_OK;
+}
+
+static void s6_prov_suspend(void *raw) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)raw;
+    p->suspend_calls++;
+    pthread_mutex_lock(&p->q_lock);
+    p->suspend_epoch++;
+    p->pending_count = 0u; /* Drop queued pre-sleep notifications on suspend */
+    pthread_mutex_unlock(&p->q_lock);
+}
+
+static void s6_prov_resume(void *raw) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)raw;
+    p->resume_calls++;
+    if (p->resume_checks_placeholder && p->waiting_missing_uid == 102u) {
+        uint64_t live_gen = p->host.active_doc_generation(p->host.host_ctx);
+        if (live_gen != 0ull && live_gen == p->opened_gen && file_exists(p->paths[1])) {
+            p->ch_ready[1] = true;
+            if (p->resume_use_ready_at && p->host.notify_chapter_ready_at != NULL) {
+                p->host.notify_chapter_ready_at(p->host.host_ctx, live_gen, 102u,
+                                                p->resume_ready_at_offset);
+            } else {
+                p->host.notify_chapter_ready(p->host.host_ctx, live_gen, 102u);
+            }
+        }
+    }
+}
+
+static void s6_prov_shutdown(void *raw) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)raw;
+    pthread_mutex_lock(&p->q_lock);
+    p->shutdown_saw_bg_io_done = p->bg_io_done;
+    pthread_mutex_unlock(&p->q_lock);
+    if (p->track_teardown && p->teardown_len < 16u) {
+        p->teardown_ev[p->teardown_len]  = S6_EV_SHUTDOWN;
+        p->teardown_gen[p->teardown_len] = p->host.active_doc_generation(p->host.host_ctx);
+        p->teardown_len++;
+    }
+    if (p->meta_io_open) {
+        p->host.pal->fs.close_io(p->host.pal->fs.ctx, &p->meta_io);
+        p->meta_io_open = false;
+    }
+    pthread_mutex_destroy(&p->q_lock);
+}
+
+static ikb_err_t s6_prov_describe(void *raw, ibr_view_desc_t *out) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)raw;
+    memset(out, 0, sizeof(*out));
+    if (!p->in_reader) {
+        out->kind         = IBR_VIEW_LIST;
+        out->list.heading = "S6Regression";
+        return IKB_OK;
+    }
+    out->kind                           = IBR_VIEW_READER;
+    out->reader.source.chapter_count    = s6_src_count;
+    out->reader.source.chapter_meta     = s6_src_meta;
+    out->reader.source.open_chapter     = s6_src_open;
+    out->reader.source.close_chapter    = s6_src_close;
+    out->reader.source.ctx              = p;
+    out->reader.initial_pos.chapter_uid = p->init_uid;
+    out->reader.initial_pos.text_offset = p->init_offset;
+    out->reader.book_title              = "S6Book";
+    out->reader.hooks                   = &k_s6_hooks;
+    out->reader.doc_ctx                 = p;
+    out->reader.doc_generation          = p->prov_token;
+    return IKB_OK;
+}
+
+static bool s6_prov_back(void *raw) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)raw;
+    if (p->in_reader) {
+        p->in_reader = false;
+        return true;
+    }
+    return false;
+}
+
+static void s6_prov_poll(void *raw) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)raw;
+    s6_pending_notif_t local[8];
+    uint32_t cnt = 0u;
+    uint32_t cur_epoch = 0u;
+
+    pthread_mutex_lock(&p->q_lock);
+    cur_epoch = p->suspend_epoch;
+    cnt = p->pending_count;
+    for (uint32_t i = 0u; i < cnt; i++) {
+        local[i] = p->pending[i];
+    }
+    p->pending_count = 0u;
+    pthread_mutex_unlock(&p->q_lock);
+
+    for (uint32_t i = 0u; i < cnt; i++) {
+        if (local[i].suspend_epoch != cur_epoch) {
+            p->pre_sleep_dropped++;
+            continue;
+        }
+        if (local[i].use_offset && p->host.notify_chapter_ready_at != NULL) {
+            p->host.notify_chapter_ready_at(p->host.host_ctx, local[i].doc_gen,
+                                            local[i].chapter_uid, local[i].text_offset);
+        } else {
+            p->host.notify_chapter_ready(p->host.host_ctx, local[i].doc_gen,
+                                         local[i].chapter_uid);
+        }
+    }
+}
+
+static const ibr_provider_t k_s6_provider = {
+    "s6_mock", "S6MockProvider", IBR_PROVIDER_API_V1,
+    s6_prov_init, s6_prov_suspend, s6_prov_resume, s6_prov_shutdown,
+    s6_prov_describe, NULL, NULL, s6_prov_back, s6_prov_poll
+};
+
+static bool s6_prepare_chapters(const char *tdir, s6_prov_ctx_t *p,
+                                const char *txt101, const char *txt102,
+                                const char *txt103, bool create_102_file) {
+    p->uids[0] = 101u;
+    p->uids[1] = 102u;
+    p->uids[2] = 103u;
+    snprintf(p->paths[0], sizeof(p->paths[0]), "%s/ch101.ikc", tdir);
+    snprintf(p->paths[1], sizeof(p->paths[1]), "%s/ch102.ikc", tdir);
+    snprintf(p->paths[2], sizeof(p->paths[2]), "%s/ch103.ikc", tdir);
+    if (!write_test_ikc_file(p->paths[0], 101u, txt101, 40u)) {
+        return false;
+    }
+    if (create_102_file && !write_test_ikc_file(p->paths[1], 102u, txt102, 160u)) {
+        return false;
+    }
+    if (!write_test_ikc_file(p->paths[2], 103u, txt103, 160u)) {
+        return false;
+    }
+    return true;
+}
+
+/* §6 Case 1 (P1): Same-instance navigation away from missing 102 -> 103, then late 102 ready */
+static void run_s6_case1_profile(ibr_hw_profile_t prof) {
+    char tdir[512];
+    make_temp_dir((prof == IBR_PROFILE_S31) ? "s6c1_s31" : "s6c1_s3", tdir, sizeof(tdir));
+
+    s6_prov_ctx_t pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    CHECK(s6_prepare_chapters(tdir, &pctx,
+                              "Chapter 101 intro cached content line.",
+                              "Chapter 102 freshly downloaded payload for Case 1 verification.",
+                              "Chapter 103 already cached multi-page text content line here.",
+                              true));
+    pctx.ch_ready[0]              = true;
+    pctx.ch_ready[1]              = false; /* 102 starts missing */
+    pctx.ch_ready[2]              = true;  /* 103 cached */
+    pctx.auto_queue_io_on_missing = true;
+    g_s6_prov                     = &pctx;
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, prof);
+    pcfg.manual_io_mode = true;
+
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal = &pal;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+    pctx.shell_ref = shell;
+    CHECK(ibr_shell_add_provider(shell, &k_s6_provider, NULL) == IKB_OK);
+
+    /* Open book at missing chapter 102 with non-zero anchor */
+    pctx.in_reader   = true;
+    pctx.init_uid    = 102u;
+    pctx.init_offset = 1800u;
+    pctx.prov_token  = 1ull;
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+
+    ibr_shell_stats_t st;
+    ibr_shell_get_stats(shell, &st);
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && sess->cur.chapter_uid == 102u && sess->cur.missing);
+    CHECK(sess->anchor_offset == 1800u);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+    uint64_t orig_gen = st.active_doc_generation;
+    uint64_t orig_docs_opened = st.total_docs_opened;
+    CHECK(orig_gen == 1ull);
+    s6_log_state("Case1", prof, "open_missing_102", shell);
+
+    /* Turn away from placeholder 102 to cached 103, then advance 1 page inside 103 */
+    ibr_event_t ev = { IBR_EVT_KEY, IBR_KEY_NEXT, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 103u);
+    CHECK(sess->cur_page == 1u && sess->anchor_offset > 0u);
+    CHECK(sess->prev_cache.valid && sess->prev_cache.chapter_uid == 102u
+          && sess->prev_cache.missing);
+    uint32_t anchor_103 = sess->anchor_offset;
+    uint32_t page_103   = sess->cur_page;
+
+    ibr_shell_get_stats(shell, &st);
+    uint32_t reloads_before = st.chapter_reloads_ok;
+    rd_fb_t fb_103;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_103, NULL, NULL));
+    size_t fb_bytes = (size_t)fb_103.stride * (size_t)fb_103.height;
+    uint64_t hash_103 = fnv1a_bytes(fb_103.pixels, fb_bytes);
+    s6_log_state("Case1", prof, "on_cached_103", shell);
+
+    /* Deliver BOTH notify_chapter_ready(gen, 102) AND notify_chapter_ready_at(gen, 102, 500) */
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(pctx.host.notify_chapter_ready_at != NULL);
+    pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, orig_gen, 102u, 500u);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.active_doc_generation == orig_gen);
+    CHECK(st.total_docs_opened == orig_docs_opened);
+    CHECK(st.chapter_reloads_ok == reloads_before);
+    CHECK(st.stale_notifications_dropped == 0u);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 103u);
+    CHECK(sess->cur_page == page_103 && sess->anchor_offset == anchor_103);
+    CHECK(!sess->prev_cache.valid); /* Stale placeholder cache slot dropped */
+
+    rd_fb_t fb_after;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_after, NULL, NULL));
+    CHECK(fnv1a_bytes(fb_after.pixels, fb_bytes) == hash_103);
+    s6_log_state("Case1", prof, "after_late_102_notifs", shell);
+
+    /* Turn back (PREV -> 103 page 0, PREV -> fresh 102 content!) */
+    ev.key = IBR_KEY_PREV;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    sess = ibr_shell_reader_session(shell);
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.active_doc_generation == orig_gen);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    CHECK(memcmp(sess->cur.view.text, "Chapter 102 freshly", 19u) == 0);
+    s6_log_state("Case1", prof, "returned_to_102", shell);
+
+    ibr_shell_destroy(shell);
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_blocks == 0u && mst.large_live_blocks == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    CHECK(ibr_pal_posix_registered_io_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    g_s6_prov = NULL;
+    rm_rf(tdir);
+}
+
+/* §6 Case 2 (P1): Waiting on 102: stale old-gen vs live-gen & failed reload preservation */
+static void run_s6_case2_profile(ibr_hw_profile_t prof) {
+    char tdir[512];
+    make_temp_dir((prof == IBR_PROFILE_S31) ? "s6c2_s31" : "s6c2_s3", tdir, sizeof(tdir));
+
+    s6_prov_ctx_t pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    CHECK(s6_prepare_chapters(tdir, &pctx,
+                              "Chapter 101 cached intro text.",
+                              "Chapter 102 V1 body line for exact anchor verification test.",
+                              "Chapter 103 cached next chapter text.",
+                              true));
+    pctx.ch_ready[0]              = true;
+    pctx.ch_ready[1]              = false;
+    pctx.ch_ready[2]              = true;
+    pctx.auto_queue_io_on_missing = false;
+    g_s6_prov                     = &pctx;
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, prof);
+    pcfg.manual_io_mode = true;
+
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal = &pal;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+    pctx.shell_ref = shell;
+    CHECK(ibr_shell_add_provider(shell, &k_s6_provider, NULL) == IKB_OK);
+
+    /* Open once (gen=1) and close so next open gets gen=2 (making gen-1 == 1 non-zero!) */
+    pctx.in_reader   = true;
+    pctx.init_uid    = 101u;
+    pctx.init_offset = 0u;
+    pctx.prov_token  = 1ull;
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+    ibr_event_t ev_back = { IBR_EVT_KEY, IBR_KEY_BACK, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+
+    /* Reopen parked on missing 102 with non-zero initial_pos anchor = 2400 */
+    pctx.in_reader   = true;
+    pctx.init_uid    = 102u;
+    pctx.init_offset = 2400u;
+    pctx.prov_token  = 2ull;
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+
+    ibr_shell_stats_t st;
+    ibr_shell_get_stats(shell, &st);
+    uint64_t live_gen = st.active_doc_generation;
+    CHECK(live_gen == 2ull);
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && sess->cur.missing && sess->cur.chapter_uid == 102u);
+    CHECK(sess->anchor_offset == 2400u);
+
+    rd_fb_t fb_ph;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_ph, NULL, NULL));
+    size_t fb_bytes = (size_t)fb_ph.stride * (size_t)fb_ph.height;
+    uint64_t hash_ph = fnv1a_bytes(fb_ph.pixels, fb_bytes);
+    s6_log_state("Case2", prof, "parked_missing_102", shell);
+
+    /* Mark 102 ready on disk, deliver stale (gen - 1) notifications -> MUST be dropped! */
+    pctx.ch_ready[1] = true;
+    pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen - 1ull, 102u);
+    pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, live_gen - 1ull, 102u, 600u);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.stale_notifications_dropped == 2u);
+    CHECK(st.chapter_reloads_ok == 0u);
+    CHECK(sess != NULL && sess->cur.missing && sess->anchor_offset == 2400u);
+    rd_fb_t fb_chk;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_chk, NULL, NULL));
+    CHECK(fnv1a_bytes(fb_chk.pixels, fb_bytes) == hash_ph);
+    s6_log_state("Case2", prof, "after_stale_gen_minus_1", shell);
+
+    /* Deliver live gen notification -> reloads 102 onto exact page containing anchor 2400 */
+    pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen, 102u);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.chapter_reloads_ok == 1u);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    rd_page_info_t pinfo;
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(pinfo.page_index > 0u);
+    CHECK(2400u >= pinfo.text_offset && 2400u < pinfo.text_end_offset);
+    CHECK(memcmp(sess->cur.view.text, "Chapter 102 V1", 14u) == 0);
+    uint32_t anchor_v1 = sess->anchor_offset;
+    uint32_t page_v1   = sess->cur_page;
+    CHECK(anchor_v1 > 0u);
+    s6_log_state("Case2", prof, "reloaded_v1_at_2400", shell);
+
+    /* Inject failing reload: test BOTH notify_chapter_ready_at (restores prev_anchor!)
+     * AND notify_chapter_updated -> preserves readable V1 page & anchor intact! */
+    CHECK(write_test_ikc_file(pctx.paths[1], 102u,
+                              "Chapter 102 V2 updated body line for reload fault recovery.", 160u));
+    pctx.ch_fail_open[1] = true;
+
+    pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, live_gen, 102u, 5200u);
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.chapter_reloads_failed == 1u && st.last_reload_err == IKB_ERR_IO);
+    CHECK(sess != NULL && !sess->cur.missing);
+    CHECK(sess->anchor_offset == anchor_v1 && sess->cur_page == page_v1);
+    CHECK(memcmp(sess->cur.view.text, "Chapter 102 V1", 14u) == 0);
+
+    pctx.host.notify_chapter_updated(pctx.host.host_ctx, live_gen, 102u);
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.chapter_reloads_failed == 2u && st.last_reload_err == IKB_ERR_IO);
+    CHECK(sess != NULL && !sess->cur.missing);
+    CHECK(sess->anchor_offset == anchor_v1 && sess->cur_page == page_v1);
+    CHECK(memcmp(sess->cur.view.text, "Chapter 102 V1", 14u) == 0);
+    s6_log_state("Case2", prof, "after_injected_reload_fail", shell);
+
+    /* Clear fault & retry -> succeeds cleanly, preserves anchor_v1, loads V2 text */
+    pctx.ch_fail_open[1] = false;
+    pctx.host.notify_chapter_updated(pctx.host.host_ctx, live_gen, 102u);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.chapter_reloads_ok == 2u && st.last_reload_err == IKB_OK);
+    CHECK(sess != NULL && !sess->cur.missing && sess->anchor_offset == anchor_v1);
+    CHECK(memcmp(sess->cur.view.text, "Chapter 102 V2", 14u) == 0);
+    s6_log_state("Case2", prof, "after_retry_v2_ok", shell);
+
+    /* Reopen parked on missing 102 with initial offset 0, then reload via notify_chapter_ready_at(gen, 102, 3600) */
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+    pctx.ch_ready[1] = false;
+    pctx.in_reader   = true;
+    pctx.init_uid    = 102u;
+    pctx.init_offset = 0u;
+    pctx.prov_token  = 3ull;
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    uint64_t gen3 = st.active_doc_generation;
+    CHECK(gen3 == 3ull);
+    CHECK(ibr_shell_reader_session(shell)->cur.missing);
+
+    pctx.ch_ready[1] = true;
+    pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, gen3, 102u, 3600u);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.chapter_reloads_ok == 3u && sess != NULL && !sess->cur.missing);
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(pinfo.page_index > 0u);
+    CHECK(3600u >= pinfo.text_offset && 3600u < pinfo.text_end_offset);
+    s6_log_state("Case2", prof, "reloaded_via_ready_at_3600", shell);
+
+    ibr_shell_destroy(shell);
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_blocks == 0u && mst.large_live_blocks == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    g_s6_prov = NULL;
+    rm_rf(tdir);
+}
+
+/* §6 Case 3 (P1): Paused/blocked background I/O MUST NOT block cached page turns */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  started_cv;
+    pthread_cond_t  release_cv;
+    bool            started;
+    bool            release;
+    bool            finished;
+} s6_io_gate_t;
+
+static void s6_blocked_io_worker(void *raw) {
+    s6_io_gate_t *g = (s6_io_gate_t *)raw;
+    pthread_mutex_lock(&g->mu);
+    g->started = true;
+    pthread_cond_broadcast(&g->started_cv);
+    while (!g->release) {
+        pthread_cond_wait(&g->release_cv, &g->mu);
+    }
+    g->finished = true;
+    pthread_mutex_unlock(&g->mu);
+}
+
+static void run_s6_case3_profile(ibr_hw_profile_t prof) {
+    char tdir[512];
+    make_temp_dir((prof == IBR_PROFILE_S31) ? "s6c3_s31" : "s6c3_s3", tdir, sizeof(tdir));
+
+    s6_prov_ctx_t pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    CHECK(s6_prepare_chapters(tdir, &pctx,
+                              "Chapter 101 cached intro text.",
+                              "Chapter 102 cached middle text.",
+                              "Chapter 103 multi-page cached text for non-blocking turn test.",
+                              true));
+    pctx.ch_ready[0] = true;
+    pctx.ch_ready[1] = true;
+    pctx.ch_ready[2] = true;
+    g_s6_prov        = &pctx;
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, prof);
+    pcfg.manual_io_mode = false; /* Real IO worker thread active */
+
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal = &pal;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+    pctx.shell_ref = shell;
+    CHECK(ibr_shell_add_provider(shell, &k_s6_provider, NULL) == IKB_OK);
+
+    pctx.in_reader   = true;
+    pctx.init_uid    = 103u;
+    pctx.init_offset = 0u;
+    pctx.prov_token  = 1ull;
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 103u);
+    CHECK(sess->cur.layout.page_count >= 3u);
+
+    uint32_t present_before = 0u;
+    rd_fb_t fb0;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb0, NULL, &present_before));
+    size_t fb_bytes = (size_t)fb0.stride * (size_t)fb0.height;
+    uint64_t hash_p0 = fnv1a_bytes(fb0.pixels, fb_bytes);
+    uint32_t pos_cb_before = pctx.pos_changed_calls;
+
+    /* Submit blocking IO job and wait until IO worker thread is actively blocked */
+    s6_io_gate_t gate;
+    memset(&gate, 0, sizeof(gate));
+    pthread_mutex_init(&gate.mu, NULL);
+    pthread_cond_init(&gate.started_cv, NULL);
+    pthread_cond_init(&gate.release_cv, NULL);
+
+    CHECK(pal.task.submit_io(pal.task.ctx, s6_blocked_io_worker, &gate) == IKB_OK);
+    pthread_mutex_lock(&gate.mu);
+    while (!gate.started) {
+        pthread_cond_wait(&gate.started_cv, &gate.mu);
+    }
+    bool io_still_blocked = !gate.finished;
+    pthread_mutex_unlock(&gate.mu);
+    CHECK(io_still_blocked);
+
+    /* Confirm wait_prerender NEVER waits on the blocked IO worker queue! */
+    pal.task.wait_prerender(pal.task.ctx);
+
+    /* Turn 2 cached pages while IO job remains actively blocked! */
+    ibr_event_t ev = { IBR_EVT_KEY, IBR_KEY_NEXT, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    pal.task.wait_prerender(pal.task.ctx);
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+
+    /* Assert page turns, present(), and on_position_changed finished BEFORE releasing IO! */
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && sess->cur.chapter_uid == 103u && sess->cur_page == 2u);
+    CHECK(sess->anchor_offset > 0u);
+
+    uint32_t present_after = 0u;
+    rd_fb_t fb2;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb2, NULL, &present_after));
+    CHECK(present_after >= present_before + 2u);
+    CHECK(fnv1a_bytes(fb2.pixels, fb_bytes) != hash_p0);
+    CHECK(pctx.pos_changed_calls >= pos_cb_before + 2u);
+    CHECK(pctx.last_pos.chapter_uid == 103u && pctx.last_pos.text_offset == sess->anchor_offset);
+    CHECK(pctx.last_page_idx == 2u);
+
+    pthread_mutex_lock(&gate.mu);
+    bool still_blocked_after_turns = (gate.started && !gate.finished);
+    pthread_mutex_unlock(&gate.mu);
+    CHECK(still_blocked_after_turns);
+    s6_log_state("Case3", prof, "turned_while_io_blocked", shell);
+
+    /* Release blocked IO job and verify clean drain */
+    pthread_mutex_lock(&gate.mu);
+    gate.release = true;
+    pthread_cond_broadcast(&gate.release_cv);
+    pthread_mutex_unlock(&gate.mu);
+
+    pal.task.wait_idle(pal.task.ctx);
+    pthread_mutex_lock(&gate.mu);
+    bool io_finished = gate.finished;
+    pthread_mutex_unlock(&gate.mu);
+    CHECK(io_finished);
+
+    pthread_cond_destroy(&gate.started_cv);
+    pthread_cond_destroy(&gate.release_cv);
+    pthread_mutex_destroy(&gate.mu);
+
+    ibr_shell_destroy(shell);
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_blocks == 0u && mst.large_live_blocks == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    g_s6_prov = NULL;
+    rm_rf(tdir);
+}
+
+/* §6 Case 4 (P2): Chapter published on disk, suspend BEFORE UI polls + failed remount guard */
+static void run_s6_case4_profile(ibr_hw_profile_t prof) {
+    char tdir[512];
+    make_temp_dir((prof == IBR_PROFILE_S31) ? "s6c4_s31" : "s6c4_s3", tdir, sizeof(tdir));
+
+    s6_prov_ctx_t pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    CHECK(s6_prepare_chapters(tdir, &pctx,
+                              "Chapter 101 cached intro text.",
+                              "",
+                              "Chapter 103 cached next text.",
+                              false)); /* ch102.ikc does NOT exist yet on disk */
+    snprintf(pctx.meta_path, sizeof(pctx.meta_path), "%s/ch101.ikc", tdir);
+    snprintf(pctx.publish_text_102, sizeof(pctx.publish_text_102),
+             "Chapter 102 published on disk before suspend for resume check.");
+    pctx.ch_ready[0]               = true;
+    pctx.ch_ready[1]               = false;
+    pctx.ch_ready[2]               = true;
+    pctx.auto_queue_io_on_missing  = true;
+    pctx.io_job_publishes_only     = true;
+    pctx.resume_checks_placeholder = true;
+    pctx.resume_use_ready_at       = true;
+    pctx.resume_ready_at_offset    = 1600u;
+    g_s6_prov                      = &pctx;
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, prof);
+    pcfg.manual_io_mode = true;
+
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    s6_fs_wrap_t fs_wrap;
+    s6_install_fs_wrap(&pal, &fs_wrap);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal = &pal;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+    pctx.shell_ref = shell;
+    CHECK(ibr_shell_add_provider(shell, &k_s6_provider, NULL) == IKB_OK);
+
+    /* Open once (gen=1) and close so Case 4 session has gen=2 (gen-1 == 1 is valid non-zero stale gen) */
+    pctx.in_reader   = true;
+    pctx.init_uid    = 101u;
+    pctx.init_offset = 0u;
+    pctx.prov_token  = 1ull;
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+    ibr_event_t ev_back = { IBR_EVT_KEY, IBR_KEY_BACK, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev_back, NULL) == IKB_OK);
+
+    /* Open parked on placeholder 102 (anchor=1600), with open meta_io handle */
+    pctx.in_reader   = true;
+    pctx.init_uid    = 102u;
+    pctx.init_offset = 1600u;
+    pctx.prov_token  = 2ull;
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) >= 1u);
+
+    ibr_shell_stats_t st;
+    ibr_shell_get_stats(shell, &st);
+    uint64_t live_gen = st.active_doc_generation;
+    CHECK(live_gen == 2ull);
+    CHECK(pctx.download_count == 1u);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 1u);
+
+    rd_fb_t fb_ph;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_ph, NULL, NULL));
+    size_t fb_bytes = (size_t)fb_ph.stride * (size_t)fb_ph.height;
+    uint64_t hash_ph = fnv1a_bytes(fb_ph.pixels, fb_bytes);
+
+    /* Step background IO job: publishes ch102.ikc on disk & queues notification,
+     * THEN suspend BEFORE UI polls! */
+    CHECK(ibr_pal_posix_step_io(pal_p));
+    CHECK(file_exists(pctx.paths[1]));
+    CHECK(pctx.pending_count == 1u);
+    CHECK(ibr_shell_reader_session(shell)->cur.missing);
+    s6_log_state("Case4", prof, "published_before_suspend", shell);
+
+    ibr_shell_suspend(shell);
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.suspended);
+    CHECK(pctx.suspend_calls == 1u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+
+    /* Inject failing reattach_all -> MUST return IKB_ERR_IO, stay suspended,
+     * NOT call provider->resume(), and perform ZERO storage reads! */
+    fs_wrap.fail_reattach = true;
+    uint32_t open_read_before = fs_wrap.open_read_calls;
+    uint32_t src_open_before  = pctx.open_chapter_calls;
+    uint32_t present_before   = 0u;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, NULL, NULL, &present_before));
+
+    CHECK(ibr_shell_resume(shell) == IKB_ERR_IO);
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.suspended);
+    CHECK(pctx.resume_calls == 0u);
+    CHECK(fs_wrap.open_read_calls == open_read_before);
+    CHECK(pctx.open_chapter_calls == src_open_before);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    uint32_t present_after_fail = 0u;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, NULL, NULL, &present_after_fail));
+    CHECK(present_after_fail == present_before);
+
+    /* Even a stray notification while still suspended MUST drop with zero storage reads */
+    pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen, 102u);
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.stale_notifications_dropped == 1u);
+    CHECK(fs_wrap.open_read_calls == open_read_before);
+    CHECK(pctx.open_chapter_calls == src_open_before);
+    s6_log_state("Case4", prof, "after_failed_remount", shell);
+
+    /* Allow reattach_all to succeed -> provider->resume() re-checks placeholder 102,
+     * emits live notification, and 102 renders real content with NO manual turn or re-download! */
+    fs_wrap.fail_reattach = false;
+    uint32_t downloads_before_wake = pctx.download_count;
+    CHECK(ibr_shell_resume(shell) == IKB_OK);
+
+    ibr_shell_get_stats(shell, &st);
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(!st.suspended);
+    CHECK(pctx.resume_calls == 1u);
+    CHECK(pctx.download_count == downloads_before_wake); /* NO re-download! */
+    CHECK(ibr_pal_posix_open_file_count(pal_p) >= 1u);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    CHECK(st.chapter_reloads_ok == 1u);
+    CHECK(memcmp(sess->cur.view.text, "Chapter 102 published", 21u) == 0);
+    rd_page_info_t pinfo;
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(1600u >= pinfo.text_offset && 1600u < pinfo.text_end_offset);
+
+    rd_fb_t fb_wake;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_wake, NULL, NULL));
+    uint64_t hash_wake = fnv1a_bytes(fb_wake.pixels, fb_bytes);
+    CHECK(hash_wake != hash_ph);
+    s6_log_state("Case4", prof, "resumed_102_rendered", shell);
+
+    /* Inject late pre-sleep stale notifications after wake -> MUST be ignored! */
+    uint32_t reloads_after_wake = st.chapter_reloads_ok;
+    uint32_t stale_before_late  = st.stale_notifications_dropped;
+
+    /* (a) Pre-sleep provider queue item with old suspend_epoch == 0 */
+    pthread_mutex_lock(&pctx.q_lock);
+    pctx.pending[0].doc_gen       = live_gen;
+    pctx.pending[0].suspend_epoch = 0u; /* pre-sleep epoch! */
+    pctx.pending[0].chapter_uid   = 102u;
+    pctx.pending[0].use_offset    = true;
+    pctx.pending[0].text_offset   = 0u;
+    pctx.pending_count            = 1u;
+    pthread_mutex_unlock(&pctx.q_lock);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(pctx.pre_sleep_dropped == 1u);
+
+    /* (b) Pre-sleep stale doc_generation host notification */
+    pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen - 1ull, 102u);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.chapter_reloads_ok == reloads_after_wake);
+    CHECK(st.stale_notifications_dropped == stale_before_late + 1u);
+    rd_fb_t fb_post;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_post, NULL, NULL));
+    CHECK(fnv1a_bytes(fb_post.pixels, fb_bytes) == hash_wake);
+    s6_log_state("Case4", prof, "after_late_presleep_notif", shell);
+
+    ibr_shell_destroy(shell);
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_blocks == 0u && mst.large_live_blocks == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    CHECK(ibr_pal_posix_registered_io_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    g_s6_prov = NULL;
+    rm_rf(tdir);
+}
+
+/* §6 Case 5 (P2): Close doc & dynamic plugin unload ordering */
+static void s6_short_bg_io_job(void *raw) {
+    s6_prov_ctx_t *p = (s6_prov_ctx_t *)raw;
+    struct timespec ts = { 0, 5 * 1000 * 1000 }; /* 5 ms */
+    (void)nanosleep(&ts, NULL);
+    pthread_mutex_lock(&p->q_lock);
+    p->bg_io_done = true;
+    pthread_mutex_unlock(&p->q_lock);
+}
+
+static void run_s6_case5_profile(ibr_hw_profile_t prof) {
+    char tdir[512];
+    make_temp_dir((prof == IBR_PROFILE_S31) ? "s6c5_s31" : "s6c5_s3", tdir, sizeof(tdir));
+
+    /* Part 5A: Instrumented close-doc & active-reader remove_provider teardown ordering */
+    s6_prov_ctx_t pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    CHECK(s6_prepare_chapters(tdir, &pctx,
+                              "Chapter 101 short text.",
+                              "Chapter 102 teardown verification chapter text.",
+                              "Chapter 103 trailing text.",
+                              true));
+    pctx.ch_ready[0]    = true;
+    pctx.ch_ready[1]    = true;
+    pctx.ch_ready[2]    = true;
+    pctx.track_teardown = true;
+    g_s6_prov           = &pctx;
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, prof);
+    pcfg.manual_io_mode = false;
+
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal = &pal;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+    pctx.shell_ref = shell;
+    CHECK(ibr_shell_add_provider(shell, &k_s6_provider, NULL) == IKB_OK);
+
+    /* Open at 101 and advance into 102 so BOTH cur(102) & prev_cache(101) hold open handles */
+    pctx.in_reader   = true;
+    pctx.init_uid    = 101u;
+    pctx.init_offset = 0u;
+    pctx.prov_token  = 1ull;
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+    ibr_event_t ev = { IBR_EVT_KEY, IBR_KEY_NEXT, 0, 0 };
+    for (int step = 0; step < 8; step++) {
+        const rd_session_t *s = ibr_shell_reader_session(shell);
+        if (s != NULL && s->cur.chapter_uid == 102u) {
+            break;
+        }
+        CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    }
+    CHECK(ibr_shell_reader_session(shell) != NULL
+          && ibr_shell_reader_session(shell)->cur.chapter_uid == 102u);
+    CHECK(pctx.live_chapter_handles == 2u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 2u);
+
+    ibr_shell_stats_t st;
+    ibr_shell_get_stats(shell, &st);
+    uint64_t gen1 = st.active_doc_generation;
+    CHECK(gen1 == 1ull);
+    s6_log_state("Case5", prof, "before_close_doc", shell);
+
+    /* Close doc via BACK -> verify active_doc_gen=0 FIRST, then close_chapter x2, then on_close_doc */
+    pctx.teardown_len                = 0u;
+    pctx.emit_stale_in_close_chapter = true;
+    pctx.stale_gen_to_emit           = gen1;
+    ev.key = IBR_KEY_BACK;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+
+    ibr_shell_get_stats(shell, &st);
+    CHECK(!st.in_reader && st.active_doc_generation == 0ull);
+    CHECK(st.stale_notifications_dropped == 1u);
+    CHECK(pctx.on_close_saw_zero_handles);
+    CHECK(pctx.on_close_saw_null_session);
+    CHECK(pctx.teardown_len == 3u);
+    CHECK(pctx.teardown_ev[0] == S6_EV_CLOSE_CHAPTER && pctx.teardown_gen[0] == 0ull);
+    CHECK(pctx.teardown_ev[1] == S6_EV_CLOSE_CHAPTER && pctx.teardown_gen[1] == 0ull);
+    CHECK(pctx.teardown_ev[2] == S6_EV_ON_CLOSE_DOC  && pctx.teardown_gen[2] == 0ull);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    s6_log_state("Case5", prof, "after_close_doc", shell);
+
+    /* Reopen & remove provider DIRECTLY from active reader with in-flight IO job */
+    pctx.in_reader    = true;
+    pctx.init_uid     = 102u;
+    pctx.init_offset  = 0u;
+    pctx.prov_token   = 2ull;
+    pctx.teardown_len = 0u;
+    pctx.bg_io_done   = false;
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 1u);
+    CHECK(pal.task.submit_io(pal.task.ctx, s6_short_bg_io_job, &pctx) == IKB_OK);
+
+    CHECK(ibr_shell_remove_provider(shell, &k_s6_provider) == IKB_OK);
+    CHECK(pctx.teardown_len == 3u);
+    CHECK(pctx.teardown_ev[0] == S6_EV_CLOSE_CHAPTER && pctx.teardown_gen[0] == 0ull);
+    CHECK(pctx.teardown_ev[1] == S6_EV_ON_CLOSE_DOC  && pctx.teardown_gen[1] == 0ull);
+    CHECK(pctx.teardown_ev[2] == S6_EV_SHUTDOWN      && pctx.teardown_gen[2] == 0ull);
+    CHECK(pctx.on_close_saw_zero_handles && pctx.on_close_saw_null_session);
+    CHECK(pctx.shutdown_saw_bg_io_done);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    CHECK(ibr_pal_posix_registered_io_count(pal_p) == 0u);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+
+    /* Part 5B: Dynamic .so plugin unload directly from active reader + post-dlclose poll */
+    ibr_plugin_t plug;
+    CHECK(ibr_plugin_load(IBR_MOCK_PLUGIN_PATH, &plug) == IKB_OK);
+    CHECK(ibr_shell_add_provider(shell, plug.provider, NULL) == IKB_OK);
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+
+    ev.key = IBR_KEY_SELECT;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_READER);
+    for (int tries = 0; tries < 20; tries++) {
+        const rd_session_t *ps = ibr_shell_reader_session(shell);
+        if (ps != NULL && !ps->cur.missing) {
+            break;
+        }
+        (void)ibr_shell_step(shell, 50, NULL);
+    }
+    CHECK(ibr_shell_reader_session(shell) != NULL
+          && !ibr_shell_reader_session(shell)->cur.missing);
+    s6_log_state("Case5", prof, "plugin_in_reader", shell);
+
+    /* Remove plugin directly from active reader -> drains tasks & shuts down before dlclose */
+    CHECK(ibr_shell_remove_provider(shell, plug.provider) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    CHECK(!st.in_reader && st.active_doc_generation == 0ull);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_LIST);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+
+    ibr_plugin_unload(&plug);
+    CHECK(plug.dl_handle == NULL && plug.provider == NULL);
+
+    /* Poll after dlclose MUST be a clean no-op with zero calls into unloaded .so */
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    s6_log_state("Case5", prof, "after_plugin_unload", shell);
+
+    ibr_shell_destroy(shell);
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.fast_live_blocks == 0u);
+    CHECK(mst.large_live_bytes == 0u && mst.large_live_blocks == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    CHECK(ibr_pal_posix_registered_io_count(pal_p) == 0u);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    g_s6_prov = NULL;
+    rm_rf(tdir);
+}
+
+static void test_s6_case1_same_instance_nav_away_and_late_ready(void) {
+    run_s6_case1_profile(IBR_PROFILE_S31);
+    run_s6_case1_profile(IBR_PROFILE_S3);
+}
+
+static void test_s6_case2_waiting_stale_vs_live_and_failed_reload(void) {
+    run_s6_case2_profile(IBR_PROFILE_S31);
+    run_s6_case2_profile(IBR_PROFILE_S3);
+}
+
+static void test_s6_case3_blocked_io_does_not_block_cached_turns(void) {
+    run_s6_case3_profile(IBR_PROFILE_S31);
+    run_s6_case3_profile(IBR_PROFILE_S3);
+}
+
+static void test_s6_case4_publish_suspend_failed_remount_and_resume(void) {
+    run_s6_case4_profile(IBR_PROFILE_S31);
+    run_s6_case4_profile(IBR_PROFILE_S3);
+}
+
+static void test_s6_case5_close_doc_and_plugin_unload_ordering(void) {
+    run_s6_case5_profile(IBR_PROFILE_S31);
+    run_s6_case5_profile(IBR_PROFILE_S3);
+}
+
 int main(void) {
     printf("Running ibreader PAL, 5-View UI Shell, and Local Provider test suite...\n");
     RUN_TEST(test_pal_posix_quota_fs_and_scoped_recovery);
@@ -1628,6 +2901,11 @@ int main(void) {
     RUN_TEST(test_suspend_resume_and_dynamic_plugin_unload);
     RUN_TEST(test_toolbar_zero_div_list_isolation_and_corrupt_open_recovery);
     RUN_TEST(test_narrow_480_toolbar_wraps_provider_switch);
+    RUN_TEST(test_s6_case1_same_instance_nav_away_and_late_ready);
+    RUN_TEST(test_s6_case2_waiting_stale_vs_live_and_failed_reload);
+    RUN_TEST(test_s6_case3_blocked_io_does_not_block_cached_turns);
+    RUN_TEST(test_s6_case4_publish_suspend_failed_remount_and_resume);
+    RUN_TEST(test_s6_case5_close_doc_and_plugin_unload_ordering);
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "FAILED: %d / %d test groups failed\n", g_tests_failed, g_tests_run);
