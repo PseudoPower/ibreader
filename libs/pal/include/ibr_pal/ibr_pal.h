@@ -20,9 +20,9 @@ extern "C" {
  * ------------------------------------------------------------------------- */
 
 typedef enum {
-    IBR_WAVE_FAST_MONO = 0, /* DU / A2 1-bit fast partial refresh */
-    IBR_WAVE_GRAY_GC16 = 1, /* 16-level grayscale refresh for illustrations / AA */
-    IBR_WAVE_FULL_CLEAN = 2 /* Full flash anti-ghosting refresh */
+    IBR_WAVE_FAST_MONO  = 0, /* DU / A2 1-bit fast partial refresh */
+    IBR_WAVE_GRAY_GC16  = 1, /* 16-level grayscale refresh for illustrations / AA */
+    IBR_WAVE_FULL_CLEAN = 2  /* Full flash anti-ghosting refresh */
 } ibr_waveform_t;
 
 typedef struct {
@@ -81,9 +81,16 @@ typedef struct {
     /* Submit async IO/network or low-priority pre-render job */
     ikb_err_t (*submit_io)(void *ctx, ibr_job_fn fn, void *arg);
     ikb_err_t (*submit_prerender)(void *ctx, ibr_job_fn fn, void *arg);
+    /* Optional: drain queued & running pre-render jobs before mutating rd_session */
+    void      (*wait_prerender)(void *ctx);
+    /* Optional: drain ALL queued & running IO and pre-render jobs (suspend/unload) */
+    void      (*wait_idle)(void *ctx);
     uint64_t  (*clock_us)(void *ctx);
     void       *ctx;
 } ibr_pal_task_t;
+
+/* Return true from directory enumeration callback to continue, false to stop */
+typedef bool (*ibr_fs_dir_cb)(const char *name, bool is_dir, void *cb_ctx);
 
 typedef struct {
     ikb_err_t (*open_read)(void *ctx, const char *path, ikb_io_t *out_io);
@@ -95,6 +102,11 @@ typedef struct {
     ikb_err_t (*atomic_write)(void *ctx, const char *path,
                               const void *data, size_t len);
     ikb_err_t (*recover_dir)(void *ctx, const char *dir_path);
+    /* Optional directory enumeration & symlink-aware subpath test for shelf scan */
+    ikb_err_t (*list_dir)(void *ctx, const char *dir_path,
+                          ibr_fs_dir_cb cb, void *cb_ctx);
+    bool      (*is_subpath)(void *ctx, const char *candidate_path,
+                            const char *root_dir);
     void       *ctx;
 } ibr_pal_fs_t;
 

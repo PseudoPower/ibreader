@@ -33,11 +33,11 @@ typedef enum {
 } ibr_view_kind_t;
 
 typedef struct {
-    const char      *title;
-    const char      *subtitle;
-    const char      *meta_right;
-    const char      *badge;
-    uint8_t          indent_level;
+    const char        *title;
+    const char        *subtitle;
+    const char        *meta_right;
+    const char        *badge;
+    uint8_t            indent_level;
     const rd_bitmap_t *cover; /* optional borrowed L8 thumbnail */
 } ibr_list_item_t;
 
@@ -67,8 +67,13 @@ typedef struct {
     uint8_t                  button_count;
 } ibr_modal_view_t;
 
-/* Hooks invoked by the shared ibreader reading engine during active reading */
+/* Hooks invoked by the shared ibreader reading engine during active reading.
+ * Every time a new document opens (including closing and reopening the same
+ * book), the host assigns a fresh monotonic `doc_generation` (1, 2, 3, ...)
+ * and delivers it via `on_doc_opened` BEFORE `rd_session_open` queries the
+ * source or triggers `on_missing_chapter`. */
 typedef struct {
+    void (*on_doc_opened)(void *doc_ctx, uint64_t doc_generation);
     void (*on_position_changed)(void *doc_ctx, uint32_t chapter_index,
                                 rd_position_t pos, uint32_t page_index,
                                 uint32_t page_count, uint32_t reading_delta_sec);
@@ -87,6 +92,10 @@ typedef struct {
     const char              *book_title;
     const ibr_doc_hooks_t   *hooks;
     void                    *doc_ctx;
+    /* Optional provider-side document instance token; changing this value while
+     * staying in IBR_VIEW_READER forces the host shell to close the previous
+     * rd_session_t and mint a new host `doc_generation`. */
+    uint64_t                 doc_generation;
     /* Optional provider-specific actions injected into the reading menu */
     const ibr_action_item_t *menu_actions;
     uint8_t                  menu_action_count;
@@ -99,13 +108,18 @@ typedef struct {
     ibr_reader_doc_t reader;
 } ibr_view_desc_t;
 
-/* Host callbacks exposed by ibreader shell to active providers */
+/* Host callbacks & optional directory roots exposed by ibreader shell */
 typedef struct {
     const ibr_pal_t *pal;
-    void (*request_redraw)(void *host_ctx);
-    void (*notify_chapter_ready)(void *host_ctx, uint32_t chapter_uid);
-    void (*notify_chapter_updated)(void *host_ctx, uint32_t chapter_uid);
-    void  *host_ctx;
+    const char      *books_dir; /* optional user books directory for local_provider */
+    const char      *cache_dir; /* optional provider cache root (skipped by local_provider) */
+    void           (*request_redraw)(void *host_ctx);
+    uint64_t       (*active_doc_generation)(void *host_ctx);
+    void           (*notify_chapter_ready)(void *host_ctx, uint64_t doc_generation,
+                                           uint32_t chapter_uid);
+    void           (*notify_chapter_updated)(void *host_ctx, uint64_t doc_generation,
+                                             uint32_t chapter_uid);
+    void            *host_ctx;
 } ibr_host_t;
 
 typedef struct ibr_provider {

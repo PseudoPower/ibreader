@@ -64,6 +64,8 @@ typedef enum {
 } SDL_EventType;
 
 enum {
+    SDLK_BACKSPACE = '\b',
+    SDLK_TAB      = '\t',
     SDLK_RETURN   = '\r',
     SDLK_ESCAPE   = '\033',
     SDLK_SPACE    = ' ',
@@ -72,7 +74,9 @@ enum {
     SDLK_EQUALS   = '=',
     SDLK_b        = 'b',
     SDLK_g        = 'g',
+    SDLK_h        = 'h',
     SDLK_i        = 'i',
+    SDLK_m        = 'm',
     SDLK_n        = 'n',
     SDLK_q        = 'q',
     SDLK_t        = 't',

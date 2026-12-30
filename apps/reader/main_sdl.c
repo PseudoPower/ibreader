@@ -10,6 +10,10 @@
 
 #include "font_builtin.h"
 #include "font_ttf.h"
+#include "ibr_pal/ibr_pal_posix.h"
+#include "ibr_ui/ibr_local_provider.h"
+#include "ibr_ui/ibr_plugin.h"
+#include "ibr_ui/ibr_shell.h"
 #include "ikb/ikb_book.h"
 #include "ikb/ikb_chapter.h"
 #include "ikb/ikb_codec.h"
@@ -84,9 +88,15 @@ static uint64_t monotonic_clock_us(void *ctx) {
 
 static void print_usage(FILE *out) {
     fprintf(out,
-        "Usage: ikb-reader <book.ikb|.ikc> [options]\n"
+        "Usage:\n"
+        "  ibreader <book.ikb|.ikc> [options]\n"
+        "  ibreader --books-dir <dir> [--cache-dir <dir>] [--plugin <mod.so>] [--profile <s31|s3>] [options]\n"
         "\n"
         "Options:\n"
+        "  --books-dir <dir>   Launch declarative 5-view UI shell scanning <dir> for .ikb books\n"
+        "  --cache-dir <dir>   Provider cache directory (skipped by local_provider)\n"
+        "  --plugin <path.so>  Mount dynamic provider plugin module (repeatable)\n"
+        "  --profile <s31|s3>  Hardware E-Ink profile in shell mode (s31=684x1216 I4, s3=480x800 I1)\n"
         "  --font <path.ttf>   TTF/OTF font path (falls back to built-in bitmap font)\n"
         "  --size <PX>         Base font size in px (default: 28)\n"
         "  --width <W>         E-Ink viewport width in px (default: 684)\n"
@@ -1057,6 +1067,313 @@ static void draw_footnotes_modal(argb_surface_t *s, const rd_font_t *font,
 }
 
 /* -------------------------------------------------------------------------
+ * Declarative 5-View UI Shell SDL2 Runner (--books-dir / --plugin / --profile)
+ * ------------------------------------------------------------------------- */
+#define APP_MAX_CLI_PLUGINS 7u
+
+typedef struct {
+    const char      *books_dir;
+    const char      *cache_dir;
+    const char      *font_path;
+    const char      *plugin_paths[APP_MAX_CLI_PLUGINS];
+    uint32_t         plugin_count;
+    ibr_hw_profile_t profile;
+    bool             custom_geom;
+    uint32_t         width;
+    uint32_t         height;
+    ikb_pixel_fmt_t  fmt;
+    uint32_t         size_px;
+    double           win_scale;
+} sdl_shell_opts_t;
+
+static int run_sdl_shell_mode(const sdl_shell_opts_t *opts) {
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, opts->profile);
+    if (opts->custom_geom) {
+        pcfg.profile      = IBR_PROFILE_CUSTOM;
+        pcfg.custom_width = (uint16_t)opts->width;
+        pcfg.custom_height = (uint16_t)opts->height;
+        pcfg.custom_fmt   = opts->fmt;
+        pcfg.custom_gray_levels = (opts->fmt == IKB_PIX_I1) ? 2u : 16u;
+        pcfg.custom_has_touch   = true;
+    }
+    pcfg.ui_ttf_path   = opts->font_path;
+    pcfg.book_ttf_path = opts->font_path;
+
+    ibr_pal_posix_t *pal_posix = NULL;
+    ibr_pal_t pal;
+    ikb_err_t err = ibr_pal_posix_init(&pal_posix, &pcfg, &pal);
+    if (err != IKB_OK) {
+        fprintf(stderr, "error: ibr_pal_posix_init failed: %s\n", ikb_err_str(err));
+        return 1;
+    }
+
+    ibr_display_caps_t caps;
+    pal.display.get_caps(pal.display.ctx, &caps);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal                  = &pal;
+    scfg.books_dir            = opts->books_dir;
+    scfg.cache_dir            = opts->cache_dir;
+    scfg.default_font_size_px = (uint16_t)opts->size_px;
+
+    ibr_shell_t *shell = NULL;
+    err = ibr_shell_create(&shell, &scfg);
+    if (err != IKB_OK) {
+        fprintf(stderr, "error: ibr_shell_create failed: %s\n", ikb_err_str(err));
+        ibr_pal_posix_destroy(pal_posix);
+        return 1;
+    }
+
+    if (opts->books_dir != NULL || opts->plugin_count == 0u) {
+        err = ibr_shell_add_provider(shell, ibr_local_provider_get(), NULL);
+        if (err != IKB_OK) {
+            fprintf(stderr, "error: failed to mount local_provider: %s\n", ikb_err_str(err));
+            ibr_shell_destroy(shell);
+            ibr_pal_posix_destroy(pal_posix);
+            return 1;
+        }
+    }
+
+    ibr_plugin_t loaded_plugins[APP_MAX_CLI_PLUGINS];
+    uint32_t loaded_count = 0u;
+    memset(loaded_plugins, 0, sizeof(loaded_plugins));
+
+    for (uint32_t i = 0u; i < opts->plugin_count; i++) {
+        err = ibr_plugin_load(opts->plugin_paths[i], &loaded_plugins[loaded_count]);
+        if (err != IKB_OK) {
+            fprintf(stderr, "error: failed to load plugin '%s': %s\n",
+                    opts->plugin_paths[i], ikb_err_str(err));
+            for (uint32_t k = 0u; k < loaded_count; k++) {
+                (void)ibr_shell_remove_provider(shell, loaded_plugins[k].provider);
+                ibr_plugin_unload(&loaded_plugins[k]);
+            }
+            ibr_shell_destroy(shell);
+            ibr_pal_posix_destroy(pal_posix);
+            return 1;
+        }
+        err = ibr_shell_add_provider(shell, loaded_plugins[loaded_count].provider, NULL);
+        if (err != IKB_OK) {
+            fprintf(stderr, "error: plugin '%s' init failed: %s\n",
+                    opts->plugin_paths[i], ikb_err_str(err));
+            ibr_plugin_unload(&loaded_plugins[loaded_count]);
+            for (uint32_t k = 0u; k < loaded_count; k++) {
+                (void)ibr_shell_remove_provider(shell, loaded_plugins[k].provider);
+                ibr_plugin_unload(&loaded_plugins[k]);
+            }
+            ibr_shell_destroy(shell);
+            ibr_pal_posix_destroy(pal_posix);
+            return 1;
+        }
+        loaded_count++;
+    }
+
+    size_t pix_count = (size_t)caps.width * (size_t)caps.height;
+    uint8_t  *l8_buf   = (uint8_t *)malloc(pix_count);
+    uint32_t *argb_buf = (uint32_t *)malloc(pix_count * sizeof(uint32_t));
+    if (l8_buf == NULL || argb_buf == NULL) {
+        free(l8_buf);
+        free(argb_buf);
+        for (uint32_t k = 0u; k < loaded_count; k++) {
+            (void)ibr_shell_remove_provider(shell, loaded_plugins[k].provider);
+            ibr_plugin_unload(&loaded_plugins[k]);
+        }
+        ibr_shell_destroy(shell);
+        ibr_pal_posix_destroy(pal_posix);
+        return 1;
+    }
+
+    int win_w = (int)((double)caps.width * opts->win_scale + 0.5);
+    int win_h = (int)((double)caps.height * opts->win_scale + 0.5);
+    if (win_w < 1) win_w = 1;
+    if (win_h < 1) win_h = 1;
+
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        fprintf(stderr, "error: SDL_Init failed: %s\n", SDL_GetError());
+        free(l8_buf);
+        free(argb_buf);
+        for (uint32_t k = 0u; k < loaded_count; k++) {
+            (void)ibr_shell_remove_provider(shell, loaded_plugins[k].provider);
+            ibr_plugin_unload(&loaded_plugins[k]);
+        }
+        ibr_shell_destroy(shell);
+        ibr_pal_posix_destroy(pal_posix);
+        return 1;
+    }
+    (void)SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+
+    SDL_Window *window = SDL_CreateWindow(
+        "ibreader",
+        SDL_WINDOWPOS_CENTERED,
+        SDL_WINDOWPOS_CENTERED,
+        win_w,
+        win_h,
+        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
+    );
+    SDL_Renderer *renderer = (window != NULL)
+                           ? SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC)
+                           : NULL;
+    if (window != NULL && renderer == NULL) {
+        renderer = SDL_CreateRenderer(window, -1, 0u);
+    }
+    SDL_Texture *texture = (renderer != NULL)
+                         ? SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                             SDL_TEXTUREACCESS_STREAMING,
+                                             (int)caps.width, (int)caps.height)
+                         : NULL;
+    if (window == NULL || renderer == NULL || texture == NULL) {
+        if (texture != NULL) SDL_DestroyTexture(texture);
+        if (renderer != NULL) SDL_DestroyRenderer(renderer);
+        if (window != NULL) SDL_DestroyWindow(window);
+        SDL_Quit();
+        free(l8_buf);
+        free(argb_buf);
+        for (uint32_t k = 0u; k < loaded_count; k++) {
+            (void)ibr_shell_remove_provider(shell, loaded_plugins[k].provider);
+            ibr_plugin_unload(&loaded_plugins[k]);
+        }
+        ibr_shell_destroy(shell);
+        ibr_pal_posix_destroy(pal_posix);
+        return 1;
+    }
+
+    (void)ibr_shell_present_if_needed(shell);
+    uint32_t shown_present_cnt = 0u;
+    bool need_window_blit = true;
+    bool running = true;
+
+    while (running) {
+        uint32_t cur_cnt = 0u;
+        ibr_waveform_t last_wave = IBR_WAVE_FAST_MONO;
+        if (ibr_pal_posix_get_last_frame(pal_posix, NULL, &last_wave, &cur_cnt)
+            && (need_window_blit || cur_cnt != shown_present_cnt)) {
+            if (ibr_pal_posix_copy_last_frame_l8(pal_posix, l8_buf, pix_count) == IKB_OK) {
+                for (size_t k = 0u; k < pix_count; k++) {
+                    uint32_t g = l8_buf[k];
+                    argb_buf[k] = 0xFF000000u | (g << 16) | (g << 8) | g;
+                }
+                (void)SDL_UpdateTexture(texture, NULL, argb_buf,
+                                        (int)((size_t)caps.width * sizeof(uint32_t)));
+                (void)SDL_RenderClear(renderer);
+                (void)SDL_RenderCopy(renderer, texture, NULL, NULL);
+                SDL_RenderPresent(renderer);
+                shown_present_cnt = cur_cnt;
+                need_window_blit  = false;
+            }
+        }
+
+        /* Drain any background wakeups from async provider threads */
+        ibr_event_t pevt;
+        while (pal.input.poll_event(pal.input.ctx, 0, &pevt)) {
+            bool q = false;
+            (void)ibr_shell_handle_event(shell, &pevt, &q);
+            if (q) {
+                running = false;
+            }
+        }
+        if (!running) {
+            break;
+        }
+
+        SDL_Event ev;
+        if (SDL_WaitEvent(&ev) == 0) {
+            break;
+        }
+
+        if (ev.type == SDL_QUIT) {
+            running = false;
+        } else if (ev.type == SDL_WINDOWEVENT) {
+            if (ev.window.event == SDL_WINDOWEVENT_EXPOSED
+                || ev.window.event == SDL_WINDOWEVENT_RESIZED
+                || ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                need_window_blit = true;
+            }
+        } else if (ev.type == SDL_KEYDOWN) {
+            SDL_Keycode sym = ev.key.keysym.sym;
+            ibr_event_t ievt;
+            memset(&ievt, 0, sizeof(ievt));
+            ievt.type = IBR_EVT_KEY;
+
+            if (sym == SDLK_q) {
+                running = false;
+            } else if (sym == SDLK_RIGHT || sym == SDLK_DOWN || sym == SDLK_PAGEDOWN || sym == SDLK_SPACE) {
+                ievt.key = IBR_KEY_NEXT;
+            } else if (sym == SDLK_LEFT || sym == SDLK_UP || sym == SDLK_PAGEUP) {
+                ievt.key = IBR_KEY_PREV;
+            } else if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER) {
+                ievt.key = IBR_KEY_SELECT;
+            } else if (sym == SDLK_ESCAPE || sym == SDLK_BACKSPACE) {
+                ievt.key = IBR_KEY_BACK;
+            } else if (sym == SDLK_m || sym == SDLK_TAB) {
+                ievt.key = IBR_KEY_MENU;
+            } else if (sym == SDLK_h) {
+                ievt.key = IBR_KEY_HOME;
+            } else if (sym == SDLK_PLUS || sym == SDLK_EQUALS || sym == SDLK_KP_PLUS) {
+                uint16_t cur_sz = ibr_shell_get_font_size(shell);
+                if (cur_sz + 2u <= IBR_SHELL_MAX_FONT_PX) {
+                    (void)ibr_shell_set_font_size(shell, (uint16_t)(cur_sz + 2u));
+                    (void)ibr_shell_present_if_needed(shell);
+                }
+            } else if (sym == SDLK_MINUS || sym == SDLK_KP_MINUS) {
+                uint16_t cur_sz = ibr_shell_get_font_size(shell);
+                if (cur_sz >= IBR_SHELL_MIN_FONT_PX + 2u) {
+                    (void)ibr_shell_set_font_size(shell, (uint16_t)(cur_sz - 2u));
+                    (void)ibr_shell_present_if_needed(shell);
+                }
+            }
+
+            if (ievt.key != IBR_KEY_NONE) {
+                bool q = false;
+                (void)ibr_shell_handle_event(shell, &ievt, &q);
+                if (q) {
+                    running = false;
+                }
+            }
+        } else if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
+            int cur_w = win_w;
+            int cur_h = win_h;
+            SDL_GetWindowSize(window, &cur_w, &cur_h);
+            if (cur_w <= 0) cur_w = win_w;
+            if (cur_h <= 0) cur_h = win_h;
+            int32_t vx = (int32_t)(((int64_t)ev.button.x * (int64_t)caps.width) / (int64_t)cur_w);
+            int32_t vy = (int32_t)(((int64_t)ev.button.y * (int64_t)caps.height) / (int64_t)cur_h);
+            ibr_event_t tevt;
+            memset(&tevt, 0, sizeof(tevt));
+            tevt.type = IBR_EVT_TAP;
+            tevt.x    = (int16_t)vx;
+            tevt.y    = (int16_t)vy;
+            bool q = false;
+            (void)ibr_shell_handle_event(shell, &tevt, &q);
+            if (q) {
+                running = false;
+            }
+        } else if (ev.type == SDL_MOUSEWHEEL) {
+            ibr_event_t wevt;
+            memset(&wevt, 0, sizeof(wevt));
+            wevt.type = IBR_EVT_KEY;
+            wevt.key  = (ev.wheel.y < 0) ? IBR_KEY_NEXT : IBR_KEY_PREV;
+            (void)ibr_shell_handle_event(shell, &wevt, NULL);
+        }
+    }
+
+    SDL_DestroyTexture(texture);
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    free(l8_buf);
+    free(argb_buf);
+
+    for (uint32_t k = 0u; k < loaded_count; k++) {
+        (void)ibr_shell_remove_provider(shell, loaded_plugins[k].provider);
+        ibr_plugin_unload(&loaded_plugins[k]);
+    }
+    ibr_shell_destroy(shell);
+    ibr_pal_posix_destroy(pal_posix);
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
  * Entry point (renamable to ikb_sdl_reader_main for headless CTest runner)
  * ------------------------------------------------------------------------- */
 #ifdef IKB_SDL_TEST_ENTRY
@@ -1075,12 +1392,41 @@ int main(int argc, char **argv)
     uint32_t chapter_idx    = 0u;
     uint32_t page_idx       = 0u;
     ikb_pixel_fmt_t cur_fmt = IKB_PIX_I4;
+    bool shell_mode         = false;
+    bool custom_geom        = false;
+    sdl_shell_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.profile = IBR_PROFILE_S31;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             print_usage(stdout);
             return 0;
+        } else if (strcmp(arg, "--books-dir") == 0 && i + 1 < argc) {
+            sopts.books_dir = argv[++i];
+            shell_mode      = true;
+        } else if (strcmp(arg, "--cache-dir") == 0 && i + 1 < argc) {
+            sopts.cache_dir = argv[++i];
+            shell_mode      = true;
+        } else if (strcmp(arg, "--plugin") == 0 && i + 1 < argc) {
+            if (sopts.plugin_count >= APP_MAX_CLI_PLUGINS) {
+                fprintf(stderr, "error: too many --plugin arguments\n");
+                return 1;
+            }
+            sopts.plugin_paths[sopts.plugin_count++] = argv[++i];
+            shell_mode = true;
+        } else if (strcmp(arg, "--profile") == 0 && i + 1 < argc) {
+            const char *pr = argv[++i];
+            if (strcmp(pr, "s31") == 0 || strcmp(pr, "S31") == 0) {
+                sopts.profile = IBR_PROFILE_S31;
+            } else if (strcmp(pr, "s3") == 0 || strcmp(pr, "S3") == 0) {
+                sopts.profile = IBR_PROFILE_S3;
+            } else {
+                fprintf(stderr, "error: invalid --profile '%s' (expected s31|s3)\n", pr);
+                return 1;
+            }
+            shell_mode = true;
         } else if (strcmp(arg, "--font") == 0 && i + 1 < argc) {
             font_path = argv[++i];
         } else if (strcmp(arg, "--size") == 0 && i + 1 < argc) {
@@ -1093,11 +1439,13 @@ int main(int argc, char **argv)
                 fprintf(stderr, "error: invalid --width value (expected 64..8192)\n");
                 return 1;
             }
+            custom_geom = true;
         } else if (strcmp(arg, "--height") == 0 && i + 1 < argc) {
             if (!parse_u32_arg(argv[++i], &height) || height < 64u || height > 8192u) {
                 fprintf(stderr, "error: invalid --height value (expected 64..8192)\n");
                 return 1;
             }
+            custom_geom = true;
         } else if (strcmp(arg, "--scale") == 0 && i + 1 < argc) {
             if (!parse_scale_arg(argv[++i], &win_scale)) {
                 fprintf(stderr, "error: invalid --scale value\n");
@@ -1125,6 +1473,7 @@ int main(int argc, char **argv)
                 fprintf(stderr, "error: invalid --fmt '%s' (expected l8|i4|i1)\n", f);
                 return 1;
             }
+            custom_geom = true;
         } else if (arg[0] != '-' && input_path == NULL) {
             input_path = arg;
         } else {
@@ -1132,6 +1481,17 @@ int main(int argc, char **argv)
             print_usage(stderr);
             return 1;
         }
+    }
+
+    if (input_path == NULL && shell_mode) {
+        sopts.font_path   = font_path;
+        sopts.custom_geom = custom_geom;
+        sopts.width       = width;
+        sopts.height      = height;
+        sopts.fmt         = cur_fmt;
+        sopts.size_px     = size_px;
+        sopts.win_scale   = win_scale;
+        return run_sdl_shell_mode(&sopts);
     }
 
     if (input_path == NULL) {
