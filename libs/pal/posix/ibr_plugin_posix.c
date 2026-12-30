@@ -35,14 +35,10 @@ ikb_err_t ibr_plugin_load(const char *so_path, ibr_plugin_t *out_plugin) {
     ibr_plugin_entry_fn entry_fn = NULL;
     memcpy(&entry_fn, &sym, sizeof(entry_fn));
     const ibr_provider_t *prov = (entry_fn != NULL) ? entry_fn() : NULL;
-    if (prov == NULL || prov->id == NULL || prov->display_name == NULL
-        || prov->init == NULL || prov->describe_view == NULL) {
+    ikb_err_t abi_err = ibr_provider_validate_abi(prov);
+    if (abi_err != IKB_OK) {
         (void)dlclose(dl);
-        return IKB_ERR_FORMAT;
-    }
-    if (prov->api_version != IBR_PROVIDER_API_V1) {
-        (void)dlclose(dl);
-        return IKB_ERR_UNSUPPORTED;
+        return abi_err;
     }
 
     out_plugin->dl_handle = dl;

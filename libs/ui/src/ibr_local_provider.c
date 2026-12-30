@@ -40,6 +40,7 @@ typedef struct {
 
     /* Active open book state */
     bool               doc_open;
+    bool               suspended;
     uint32_t           open_book_idx;
     ikb_io_t           book_io;
     ikb_reader_t       book_reader;
@@ -611,7 +612,9 @@ static void close_open_book(local_ctx_t *c) {
     if (!c->doc_open) {
         return;
     }
-    save_active_pos(c);
+    if (!c->suspended) {
+        save_active_pos(c);
+    }
     free_active_toc(c);
     rd_source_ikb_free(&c->ikb_src);
     if (c->host.pal != NULL && c->host.pal->fs.close_io != NULL) {
@@ -715,7 +718,9 @@ static void local_on_close_doc(void *doc_ctx) {
     if (c == NULL) {
         return;
     }
-    save_active_pos(c);
+    if (!c->suspended) {
+        save_active_pos(c);
+    }
     if (c->screen != LOCAL_SCREEN_TOC) {
         close_open_book(c);
         c->screen = LOCAL_SCREEN_SHELF;
@@ -798,7 +803,14 @@ static bool local_get_toc_item(void *raw_ctx, uint32_t index, ibr_list_item_t *o
 }
 
 static ikb_err_t local_init(void **out_ctx, const ibr_host_t *host) {
-    if (out_ctx == NULL || host == NULL || host->pal == NULL
+    if (out_ctx == NULL || host == NULL) {
+        return IKB_ERR_INVALID_ARG;
+    }
+    if (host->api_version < IBR_PROVIDER_API_V2
+        || host->struct_size < (uint32_t)sizeof(ibr_host_t)) {
+        return IKB_ERR_UNSUPPORTED;
+    }
+    if (host->pal == NULL
         || host->pal->fast_alloc.alloc == NULL || host->pal->fast_alloc.free == NULL) {
         return IKB_ERR_INVALID_ARG;
     }
@@ -819,11 +831,22 @@ static void local_suspend(void *raw_ctx) {
     local_ctx_t *c = (local_ctx_t *)raw_ctx;
     if (c != NULL) {
         save_active_pos(c);
+        c->suspended = true;
     }
 }
 
 static void local_resume(void *raw_ctx) {
-    (void)raw_ctx;
+    local_ctx_t *c = (local_ctx_t *)raw_ctx;
+    if (c != NULL) {
+        c->suspended = false;
+    }
+}
+
+static void local_prepare_shutdown(void *raw_ctx) {
+    local_ctx_t *c = (local_ctx_t *)raw_ctx;
+    if (c != NULL && !c->suspended) {
+        save_active_pos(c);
+    }
 }
 
 static void local_shutdown(void *raw_ctx) {
@@ -948,7 +971,7 @@ static void local_on_poll(void *raw_ctx) {
 static const ibr_provider_t k_local_provider = {
     "local",
     "本地书库",
-    IBR_PROVIDER_API_V1,
+    IBR_PROVIDER_API_V2,
     local_init,
     local_suspend,
     local_resume,
@@ -957,7 +980,9 @@ static const ibr_provider_t k_local_provider = {
     local_on_select_item,
     local_on_action,
     local_on_back,
-    local_on_poll
+    local_on_poll,
+    (uint32_t)sizeof(ibr_provider_t),
+    local_prepare_shutdown
 };
 
 const ibr_provider_t *ibr_local_provider_get(void) {

@@ -654,17 +654,17 @@ static void drop_adjacent_cached_slot_by_uid(rd_session_t *s, uint32_t uid) {
     }
 }
 
-static void handle_chapter_notification(ibr_shell_t *sh, uint64_t doc_gen,
-                                        uint32_t chapter_uid,
-                                        bool override_anchor,
-                                        uint32_t text_offset) {
+static ikb_err_t handle_chapter_notification(ibr_shell_t *sh, uint64_t doc_gen,
+                                             uint32_t chapter_uid,
+                                             bool override_anchor,
+                                             uint32_t text_offset) {
     if (sh == NULL) {
-        return;
+        return IKB_ERR_INVALID_ARG;
     }
     if (!sh->in_reader || !sh->session.active || sh->suspended
         || doc_gen == 0ull || doc_gen != sh->active_doc_gen) {
         sh->stale_notifications_dropped++;
-        return;
+        return IKB_ERR_ABORTED;
     }
 
     shell_quiesce_prerender(sh);
@@ -675,6 +675,13 @@ static void handle_chapter_notification(ibr_shell_t *sh, uint64_t doc_gen,
             sh->session.anchor_offset = text_offset;
         }
         ikb_err_t rc = rd_session_reload_chapter(&sh->session);
+        if (rc == IKB_OK && sh->session.cur.missing) {
+            /* Chapter is still an uncached placeholder: restore anchor & fail */
+            sh->session.anchor_offset = prev_anchor;
+            sh->last_reload_err       = IKB_ERR_NOT_FOUND;
+            sh->chapter_reloads_failed++;
+            return IKB_ERR_NOT_FOUND;
+        }
         sh->last_reload_err = rc;
         if (rc == IKB_OK) {
             sh->chapter_reloads_ok++;
@@ -683,36 +690,37 @@ static void handle_chapter_notification(ibr_shell_t *sh, uint64_t doc_gen,
             shell_invalidate_prerender(sh);
             shell_notify_reading_state(sh, true);
             sh->needs_redraw = true;
-        } else {
-            /* Failed reload preserves existing readable page & anchor intact! */
-            sh->session.anchor_offset = prev_anchor;
-            sh->chapter_reloads_failed++;
+            return IKB_OK;
         }
-        return;
+        /* Failed reload preserves existing readable page & anchor intact! */
+        sh->session.anchor_offset = prev_anchor;
+        sh->chapter_reloads_failed++;
+        return rc;
     }
 
     /* Prefetched or previously-visited non-current chapter: drop stale
      * adjacent cache slot without disturbing the user's visible page! */
     drop_adjacent_cached_slot_by_uid(&sh->session, chapter_uid);
+    return override_anchor ? IKB_ERR_ABORTED : IKB_OK;
 }
 
-static void host_notify_chapter_ready(void *host_ctx, uint64_t doc_generation,
-                                      uint32_t chapter_uid) {
-    handle_chapter_notification((ibr_shell_t *)host_ctx, doc_generation,
-                                chapter_uid, false, 0u);
+static ikb_err_t host_notify_chapter_ready(void *host_ctx, uint64_t doc_generation,
+                                           uint32_t chapter_uid) {
+    return handle_chapter_notification((ibr_shell_t *)host_ctx, doc_generation,
+                                       chapter_uid, false, 0u);
 }
 
-static void host_notify_chapter_updated(void *host_ctx, uint64_t doc_generation,
-                                        uint32_t chapter_uid) {
-    handle_chapter_notification((ibr_shell_t *)host_ctx, doc_generation,
-                                chapter_uid, false, 0u);
+static ikb_err_t host_notify_chapter_updated(void *host_ctx, uint64_t doc_generation,
+                                             uint32_t chapter_uid) {
+    return handle_chapter_notification((ibr_shell_t *)host_ctx, doc_generation,
+                                       chapter_uid, false, 0u);
 }
 
-static void host_notify_chapter_ready_at(void *host_ctx, uint64_t doc_generation,
-                                         uint32_t chapter_uid,
-                                         uint32_t text_offset) {
-    handle_chapter_notification((ibr_shell_t *)host_ctx, doc_generation,
-                                chapter_uid, true, text_offset);
+static ikb_err_t host_notify_chapter_ready_at(void *host_ctx, uint64_t doc_generation,
+                                              uint32_t chapter_uid,
+                                              uint32_t text_offset) {
+    return handle_chapter_notification((ibr_shell_t *)host_ctx, doc_generation,
+                                       chapter_uid, true, text_offset);
 }
 
 /* -------------------------------------------------------------------------
@@ -1253,6 +1261,8 @@ ikb_err_t ibr_shell_create(ibr_shell_t **out_shell, const ibr_shell_cfg_t *cfg) 
     sh->needs_redraw          = true;
     sh->force_full_clean      = true;
 
+    sh->host.api_version             = IBR_PROVIDER_API_V2;
+    sh->host.struct_size             = (uint32_t)sizeof(sh->host);
     sh->host.pal                     = &sh->pal;
     sh->host.books_dir               = sh->books_dir_copy;
     sh->host.cache_dir               = sh->cache_dir_copy;
@@ -1271,9 +1281,23 @@ void ibr_shell_destroy(ibr_shell_t *sh) {
     if (sh == NULL) {
         return;
     }
+
+    /* Phase 1 (P0-1): Cancel in-flight tasks & stop new work on all providers
+     * BEFORE any wait, while keeping sources & contexts alive. */
+    for (uint32_t i = 0u; i < sh->provider_count; i++) {
+        if (sh->providers[i].prov != NULL
+            && sh->providers[i].prov->prepare_shutdown != NULL) {
+            sh->providers[i].prov->prepare_shutdown(sh->providers[i].ctx);
+        }
+    }
+
+    /* Phase 2: Invalidate doc_gen, close chapters & session, call on_close_doc. */
     shell_close_active_reader(sh);
+
+    /* Phase 3: Wait for already-cancelled background tasks to exit. */
     shell_quiesce_all_tasks(sh);
 
+    /* Phase 4: Release provider resources after sessions & tasks are idle. */
     for (uint32_t i = 0u; i < sh->provider_count; i++) {
         if (sh->providers[i].prov != NULL && sh->providers[i].prov->shutdown != NULL) {
             sh->providers[i].prov->shutdown(sh->providers[i].ctx);
@@ -1283,6 +1307,7 @@ void ibr_shell_destroy(ibr_shell_t *sh) {
     }
     sh->provider_count = 0u;
 
+    /* Phase 5: Safety quiesce & free shell memory. */
     shell_quiesce_all_tasks(sh);
     shell_free_prerender_buffers(sh);
 
@@ -1299,12 +1324,12 @@ ikb_err_t ibr_shell_add_provider(ibr_shell_t *sh,
     if (out_provider_ctx != NULL) {
         *out_provider_ctx = NULL;
     }
-    if (sh == NULL || provider == NULL || provider->init == NULL
-        || provider->describe_view == NULL) {
+    if (sh == NULL) {
         return IKB_ERR_INVALID_ARG;
     }
-    if (provider->api_version != IBR_PROVIDER_API_V1) {
-        return IKB_ERR_UNSUPPORTED;
+    ikb_err_t abi_err = ibr_provider_validate_abi(provider);
+    if (abi_err != IKB_OK) {
+        return abi_err;
     }
     if (sh->provider_count >= IBR_SHELL_MAX_PROVIDERS) {
         return IKB_ERR_LIMIT;
@@ -1345,14 +1370,28 @@ ikb_err_t ibr_shell_remove_provider(ibr_shell_t *sh,
         return IKB_ERR_NOT_FOUND;
     }
 
-    if (sh->active_prov == found && sh->in_reader) {
+    bool removed_active = (sh->active_prov == found);
+
+    /* Phase 1 (P0-1): Cancel ONLY target provider BEFORE any wait!
+     * Must NOT disturb other mounted providers. */
+    if (provider->prepare_shutdown != NULL) {
+        provider->prepare_shutdown(sh->providers[found].ctx);
+    }
+
+    /* Phase 2: Close active reader session if owned by target provider. */
+    if (removed_active && sh->in_reader) {
         shell_close_active_reader(sh);
     }
+
+    /* Phase 3: Wait for cancelled tasks to finish. */
     shell_quiesce_all_tasks(sh);
 
+    /* Phase 4: Shutdown target provider & release its resources. */
     if (provider->shutdown != NULL) {
         provider->shutdown(sh->providers[found].ctx);
     }
+
+    /* Phase 5: Safety quiesce & compact providers[]. */
     shell_quiesce_all_tasks(sh);
 
     for (uint32_t i = found; i + 1u < sh->provider_count; i++) {
@@ -1367,18 +1406,27 @@ ikb_err_t ibr_shell_remove_provider(ibr_shell_t *sh,
     sh->saved_shelf_sig[sh->provider_count]      = 0ull;
     sh->saved_shelf_selected[sh->provider_count] = 0u;
 
-    if (sh->provider_count == 0u || sh->active_prov >= sh->provider_count) {
+    if (sh->provider_count == 0u) {
         sh->active_prov = 0u;
+    } else if (removed_active) {
+        if (sh->active_prov >= sh->provider_count) {
+            sh->active_prov = 0u;
+        }
+    } else if (found < sh->active_prov) {
+        sh->active_prov--;
     }
-    memset(&sh->cur_view, 0, sizeof(sh->cur_view));
-    sh->has_last_view        = false;
-    sh->last_list_was_shelf  = false;
-    sh->list_selected        = 0u;
-    sh->list_page            = 0u;
-    sh->list_focus_toolbar   = false;
-    sh->list_toolbar_focus   = 0u;
-    sh->force_full_clean     = true;
-    sh->needs_redraw         = true;
+
+    if (removed_active) {
+        memset(&sh->cur_view, 0, sizeof(sh->cur_view));
+        sh->has_last_view       = false;
+        sh->last_list_was_shelf = false;
+        sh->list_selected       = 0u;
+        sh->list_page           = 0u;
+        sh->list_focus_toolbar  = false;
+        sh->list_toolbar_focus  = 0u;
+    }
+    sh->force_full_clean = true;
+    sh->needs_redraw     = true;
     return IKB_OK;
 }
 

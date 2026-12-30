@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 /* -------------------------------------------------------------------------
- * Content Provider & Dual-Mode Plugin VTable (IBR_PROVIDER_API_V1)
+ * Content Provider & Dual-Mode Plugin VTable (IBR_PROVIDER_API_V2)
  *
  * Powers BOTH deployment shapes from the exact same provider implementation:
  *   1) Turnkey single-purpose app (e.g. standalone `weread-app` booting
@@ -22,8 +22,18 @@ extern "C" {
  *   2) Extensible multi-source `ibreader` (built-in `local_provider` plus
  *      compile-time XIP static plugins on ESP32 or dlopen `.so` plugins on
  *      Raspberry Pi / Linux / macOS).
+ *
+ * ABI evolution rules:
+ *   - `IBR_PROVIDER_API_V1` (1u) is preserved as a constant for recognition.
+ *     Two historical V1 host layouts exist (`5b51227` 64 B and `f6c91c5` 72 B)
+ *     that cannot be distinguished by version alone, so V2 hosts fail-closed
+ *     and reject all V1 providers BEFORE calling `init`.
+ *   - All V1 prefix fields of `ibr_provider_t` (`id` through `on_poll`) stay
+ *     frozen in exact offset order so legacy V1 hosts can safely inspect
+ *     `api_version` and reject V2 plugins pre-`init` with `IKB_ERR_UNSUPPORTED`.
  * ------------------------------------------------------------------------- */
 #define IBR_PROVIDER_API_V1 1u
+#define IBR_PROVIDER_API_V2 2u
 
 typedef enum {
     IBR_VIEW_LIST   = 0, /* Paged shelf (with covers) or compact catalog/TOC list */
@@ -110,25 +120,30 @@ typedef struct {
 
 /* Host callbacks & optional directory roots exposed by ibreader shell */
 typedef struct {
+    uint32_t         api_version; /* IBR_PROVIDER_API_V2 */
+    uint32_t         struct_size; /* sizeof(ibr_host_t) */
     const ibr_pal_t *pal;
     const char      *books_dir; /* optional user books directory for local_provider */
     const char      *cache_dir; /* optional provider cache root (skipped by local_provider) */
     void           (*request_redraw)(void *host_ctx);
     uint64_t       (*active_doc_generation)(void *host_ctx);
-    void           (*notify_chapter_ready)(void *host_ctx, uint64_t doc_generation,
+    ikb_err_t      (*notify_chapter_ready)(void *host_ctx, uint64_t doc_generation,
                                            uint32_t chapter_uid);
-    void           (*notify_chapter_updated)(void *host_ctx, uint64_t doc_generation,
+    ikb_err_t      (*notify_chapter_updated)(void *host_ctx, uint64_t doc_generation,
                                              uint32_t chapter_uid);
     void            *host_ctx;
-    void           (*notify_chapter_ready_at)(void *host_ctx, uint64_t doc_generation,
+    ikb_err_t      (*notify_chapter_ready_at)(void *host_ctx, uint64_t doc_generation,
                                               uint32_t chapter_uid,
                                               uint32_t text_offset);
 } ibr_host_t;
 
 typedef struct ibr_provider {
+    /* V1 prefix fields & offsets are FROZEN so legacy V1 hosts (`5b51227`,
+     * `f6c91c5`) can safely inspect `id`/`display_name`/`api_version`/`init`/
+     * `describe_view` and reject V2 plugins pre-`init` with IKB_ERR_UNSUPPORTED. */
     const char *id;           /* e.g. "local", "weread" */
     const char *display_name; /* e.g. "本地书库", "微信读书" */
-    uint32_t    api_version;  /* IBR_PROVIDER_API_V1 */
+    uint32_t    api_version;  /* IBR_PROVIDER_API_V2 */
 
     ikb_err_t (*init)(void **out_ctx, const ibr_host_t *host);
     void      (*suspend)(void *ctx); /* close FILE* & free transient caches on standby */
@@ -140,7 +155,29 @@ typedef struct ibr_provider {
     ikb_err_t (*on_action)(void *ctx, uint32_t action_id);
     bool      (*on_back)(void *ctx); /* return true if handled internally */
     void      (*on_poll)(void *ctx); /* called on UI thread after wake_ui() */
+
+    /* V2 additions appended strictly after the frozen V1 prefix */
+    uint32_t    struct_size;                  /* sizeof(ibr_provider_t) */
+    void      (*prepare_shutdown)(void *ctx); /* optional early cancel hook before quiesce */
 } ibr_provider_t;
+
+/* Shared static + dynamic provider ABI validator.
+ * Inspects V1-prefix pointers and `api_version == IBR_PROVIDER_API_V2` BEFORE
+ * reading `struct_size` so legacy V1 descriptors (`5b51227` / `f6c91c5`) are
+ * rejected fail-closed pre-`init` with zero out-of-bounds read. */
+static inline ikb_err_t ibr_provider_validate_abi(const ibr_provider_t *prov) {
+    if (prov == NULL || prov->id == NULL || prov->display_name == NULL
+        || prov->init == NULL || prov->describe_view == NULL) {
+        return IKB_ERR_FORMAT;
+    }
+    if (prov->api_version != IBR_PROVIDER_API_V2) {
+        return IKB_ERR_UNSUPPORTED;
+    }
+    if (prov->struct_size < (uint32_t)sizeof(ibr_provider_t)) {
+        return IKB_ERR_UNSUPPORTED;
+    }
+    return IKB_OK;
+}
 
 /* Entry symbol exported by dynamic `.so` plugins on Linux / Raspberry Pi / macOS */
 typedef const ibr_provider_t *(*ibr_plugin_entry_fn)(void);

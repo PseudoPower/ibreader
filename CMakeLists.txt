@@ -254,7 +254,7 @@ if(IBR_BUILD_TESTS)
     add_library(ibr_mock_plugin MODULE
         tests/mock_plugin.c
     )
-    target_link_libraries(ibr_mock_plugin PRIVATE ibreader::sdk)
+    target_link_libraries(ibr_mock_plugin PRIVATE ibreader::sdk Threads::Threads)
     target_compile_options(ibr_mock_plugin PRIVATE ${IBR_STRICT_WARN_FLAGS})
 
     add_executable(test_pal_ui_shell

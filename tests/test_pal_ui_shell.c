@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -640,9 +641,10 @@ static bool prof_on_back(void *raw) {
 }
 
 static const ibr_provider_t k_prof_provider = {
-    "prof_mock", "ProfileTest", IBR_PROVIDER_API_V1,
+    "prof_mock", "ProfileTest", IBR_PROVIDER_API_V2,
     prof_init, NULL, NULL, prof_shutdown,
-    prof_describe, prof_on_select, prof_on_action, prof_on_back, NULL
+    prof_describe, prof_on_select, prof_on_action, prof_on_back, NULL,
+    (uint32_t)sizeof(ibr_provider_t), NULL
 };
 
 static void verify_profile_all_views(ibr_hw_profile_t prof,
@@ -843,7 +845,7 @@ static void race_src_close(void *ctx, uint32_t idx, ikc_reader_t *ch) {
 static void race_io_worker_job(void *raw) {
     race_job_t *j = (race_job_t *)raw;
     j->doc->ready = true;
-    j->host->notify_chapter_ready(j->host->host_ctx, j->captured_gen, j->captured_uid);
+    (void)j->host->notify_chapter_ready(j->host->host_ctx, j->captured_gen, j->captured_uid);
 }
 
 static void race_on_doc_opened(void *doc_ctx, uint64_t gen) {
@@ -917,9 +919,10 @@ static bool race_prov_back(void *raw) {
 }
 
 static const ibr_provider_t k_race_provider = {
-    "race", "RaceProvider", IBR_PROVIDER_API_V1,
+    "race", "RaceProvider", IBR_PROVIDER_API_V2,
     race_prov_init, NULL, NULL, race_prov_shutdown,
-    race_prov_describe, NULL, NULL, race_prov_back, NULL
+    race_prov_describe, NULL, NULL, race_prov_back, NULL,
+    (uint32_t)sizeof(ibr_provider_t), NULL
 };
 
 static void test_doc_generation_and_reload_fault_injection(void) {
@@ -1006,7 +1009,7 @@ static void test_doc_generation_and_reload_fault_injection(void) {
 
     /* Stale gen=1 notification again -> MUST NOT reload gen=3! */
     rctx.doc_a.ready = true;
-    rctx.host.notify_chapter_ready(rctx.host.host_ctx, 1ull, 42u);
+    CHECK(rctx.host.notify_chapter_ready(rctx.host.host_ctx, 1ull, 42u) == IKB_ERR_ABORTED);
     ibr_shell_get_stats(shell, &stats);
     CHECK(stats.stale_notifications_dropped == 2u);
     CHECK(ibr_shell_reader_session(shell)->cur.missing);
@@ -1028,7 +1031,7 @@ static void test_doc_generation_and_reload_fault_injection(void) {
     CHECK(write_test_ikc_file(rctx.doc_a.ikc_path, 42u,
                               "Alpha UPDATED chapter forty-two paragraph line for anchor testing.", 120u));
     ibr_pal_posix_inject_io_error(pal_p, 1u);
-    rctx.host.notify_chapter_updated(rctx.host.host_ctx, 3ull, 42u);
+    CHECK(rctx.host.notify_chapter_updated(rctx.host.host_ctx, 3ull, 42u) == IKB_ERR_IO);
 
     ibr_shell_get_stats(shell, &stats);
     CHECK(stats.chapter_reloads_failed == 1u);
@@ -1039,7 +1042,7 @@ static void test_doc_generation_and_reload_fault_injection(void) {
     CHECK(memcmp(sess->cur.view.text, "Alpha book", 10u) == 0); /* Old readable chapter intact! */
 
     /* Clear fault (already consumed) & retry notify_chapter_updated -> succeeds & preserves anchor! */
-    rctx.host.notify_chapter_updated(rctx.host.host_ctx, 3ull, 42u);
+    CHECK(rctx.host.notify_chapter_updated(rctx.host.host_ctx, 3ull, 42u) == IKB_OK);
     CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
     ibr_shell_get_stats(shell, &stats);
     CHECK(stats.chapter_reloads_ok == 2u);
@@ -1352,9 +1355,10 @@ static bool nav_on_back(void *raw) {
 }
 
 static const ibr_provider_t k_nav_reg_provider = {
-    "nav_reg", "NavRegression", IBR_PROVIDER_API_V1,
+    "nav_reg", "NavRegression", IBR_PROVIDER_API_V2,
     nav_init, NULL, NULL, nav_shutdown,
-    nav_describe, nav_on_select, nav_on_action, nav_on_back, NULL
+    nav_describe, nav_on_select, nav_on_action, nav_on_back, NULL,
+    (uint32_t)sizeof(ibr_provider_t), NULL
 };
 
 static void test_toolbar_zero_div_list_isolation_and_corrupt_open_recovery(void) {
@@ -1532,14 +1536,16 @@ static ikb_err_t narrow_prov_action(void *raw, uint32_t act) {
 }
 
 static const ibr_provider_t k_narrow_prov_a = {
-    "p_a", "微信读书", IBR_PROVIDER_API_V1,
+    "p_a", "微信读书", IBR_PROVIDER_API_V2,
     narrow_prov_init, NULL, NULL, narrow_prov_shutdown,
-    narrow_prov_describe, NULL, narrow_prov_action, NULL, NULL
+    narrow_prov_describe, NULL, narrow_prov_action, NULL, NULL,
+    (uint32_t)sizeof(ibr_provider_t), NULL
 };
 static const ibr_provider_t k_narrow_prov_b = {
-    "p_b", "本地书库", IBR_PROVIDER_API_V1,
+    "p_b", "本地书库", IBR_PROVIDER_API_V2,
     narrow_prov_init, NULL, NULL, narrow_prov_shutdown,
-    narrow_prov_describe, NULL, narrow_prov_action, NULL, NULL
+    narrow_prov_describe, NULL, narrow_prov_action, NULL, NULL,
+    (uint32_t)sizeof(ibr_provider_t), NULL
 };
 
 static void test_narrow_480_toolbar_wraps_provider_switch(void) {
@@ -1865,7 +1871,7 @@ static void s6_src_close(void *ctx, uint32_t idx, ikc_reader_t *ch) {
     }
     if (p->emit_stale_in_close_chapter) {
         p->emit_stale_in_close_chapter = false;
-        p->host.notify_chapter_ready(p->host.host_ctx, p->stale_gen_to_emit, 102u);
+        (void)p->host.notify_chapter_ready(p->host.host_ctx, p->stale_gen_to_emit, 102u);
     }
     if (ch != NULL && ch->io.ctx != NULL) {
         p->host.pal->fs.close_io(p->host.pal->fs.ctx, &ch->io);
@@ -1900,7 +1906,7 @@ static void s6_io_worker_job(void *raw) {
     }
 
     p->ch_ready[j->chapter_index] = true;
-    p->host.notify_chapter_ready(p->host.host_ctx, j->captured_gen, j->chapter_uid);
+    (void)p->host.notify_chapter_ready(p->host.host_ctx, j->captured_gen, j->chapter_uid);
 }
 
 static void s6_on_doc_opened(void *doc_ctx, uint64_t doc_gen) {
@@ -1994,10 +2000,10 @@ static void s6_prov_resume(void *raw) {
         if (live_gen != 0ull && live_gen == p->opened_gen && file_exists(p->paths[1])) {
             p->ch_ready[1] = true;
             if (p->resume_use_ready_at && p->host.notify_chapter_ready_at != NULL) {
-                p->host.notify_chapter_ready_at(p->host.host_ctx, live_gen, 102u,
-                                                p->resume_ready_at_offset);
+                (void)p->host.notify_chapter_ready_at(p->host.host_ctx, live_gen, 102u,
+                                                      p->resume_ready_at_offset);
             } else {
-                p->host.notify_chapter_ready(p->host.host_ctx, live_gen, 102u);
+                (void)p->host.notify_chapter_ready(p->host.host_ctx, live_gen, 102u);
             }
         }
     }
@@ -2073,19 +2079,20 @@ static void s6_prov_poll(void *raw) {
             continue;
         }
         if (local[i].use_offset && p->host.notify_chapter_ready_at != NULL) {
-            p->host.notify_chapter_ready_at(p->host.host_ctx, local[i].doc_gen,
-                                            local[i].chapter_uid, local[i].text_offset);
+            (void)p->host.notify_chapter_ready_at(p->host.host_ctx, local[i].doc_gen,
+                                                  local[i].chapter_uid, local[i].text_offset);
         } else {
-            p->host.notify_chapter_ready(p->host.host_ctx, local[i].doc_gen,
-                                         local[i].chapter_uid);
+            (void)p->host.notify_chapter_ready(p->host.host_ctx, local[i].doc_gen,
+                                               local[i].chapter_uid);
         }
     }
 }
 
 static const ibr_provider_t k_s6_provider = {
-    "s6_mock", "S6MockProvider", IBR_PROVIDER_API_V1,
+    "s6_mock", "S6MockProvider", IBR_PROVIDER_API_V2,
     s6_prov_init, s6_prov_suspend, s6_prov_resume, s6_prov_shutdown,
-    s6_prov_describe, NULL, NULL, s6_prov_back, s6_prov_poll
+    s6_prov_describe, NULL, NULL, s6_prov_back, s6_prov_poll,
+    (uint32_t)sizeof(ibr_provider_t), NULL
 };
 
 static bool s6_prepare_chapters(const char *tdir, s6_prov_ctx_t *p,
@@ -2185,7 +2192,8 @@ static void run_s6_case1_profile(ibr_hw_profile_t prof) {
     /* Deliver BOTH notify_chapter_ready(gen, 102) AND notify_chapter_ready_at(gen, 102, 500) */
     CHECK(ibr_pal_posix_step_io(pal_p));
     CHECK(pctx.host.notify_chapter_ready_at != NULL);
-    pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, orig_gen, 102u, 500u);
+    CHECK(pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, orig_gen, 102u, 500u)
+          == IKB_ERR_ABORTED);
     CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
 
     ibr_shell_get_stats(shell, &st);
@@ -2291,8 +2299,10 @@ static void run_s6_case2_profile(ibr_hw_profile_t prof) {
 
     /* Mark 102 ready on disk, deliver stale (gen - 1) notifications -> MUST be dropped! */
     pctx.ch_ready[1] = true;
-    pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen - 1ull, 102u);
-    pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, live_gen - 1ull, 102u, 600u);
+    CHECK(pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen - 1ull, 102u)
+          == IKB_ERR_ABORTED);
+    CHECK(pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, live_gen - 1ull, 102u, 600u)
+          == IKB_ERR_ABORTED);
     CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
     ibr_shell_get_stats(shell, &st);
     sess = ibr_shell_reader_session(shell);
@@ -2305,7 +2315,7 @@ static void run_s6_case2_profile(ibr_hw_profile_t prof) {
     s6_log_state("Case2", prof, "after_stale_gen_minus_1", shell);
 
     /* Deliver live gen notification -> reloads 102 onto exact page containing anchor 2400 */
-    pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen, 102u);
+    CHECK(pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen, 102u) == IKB_OK);
     CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
     ibr_shell_get_stats(shell, &st);
     sess = ibr_shell_reader_session(shell);
@@ -2327,7 +2337,8 @@ static void run_s6_case2_profile(ibr_hw_profile_t prof) {
                               "Chapter 102 V2 updated body line for reload fault recovery.", 160u));
     pctx.ch_fail_open[1] = true;
 
-    pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, live_gen, 102u, 5200u);
+    CHECK(pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, live_gen, 102u, 5200u)
+          == IKB_ERR_IO);
     ibr_shell_get_stats(shell, &st);
     sess = ibr_shell_reader_session(shell);
     CHECK(st.chapter_reloads_failed == 1u && st.last_reload_err == IKB_ERR_IO);
@@ -2335,7 +2346,8 @@ static void run_s6_case2_profile(ibr_hw_profile_t prof) {
     CHECK(sess->anchor_offset == anchor_v1 && sess->cur_page == page_v1);
     CHECK(memcmp(sess->cur.view.text, "Chapter 102 V1", 14u) == 0);
 
-    pctx.host.notify_chapter_updated(pctx.host.host_ctx, live_gen, 102u);
+    CHECK(pctx.host.notify_chapter_updated(pctx.host.host_ctx, live_gen, 102u)
+          == IKB_ERR_IO);
     ibr_shell_get_stats(shell, &st);
     sess = ibr_shell_reader_session(shell);
     CHECK(st.chapter_reloads_failed == 2u && st.last_reload_err == IKB_ERR_IO);
@@ -2346,7 +2358,7 @@ static void run_s6_case2_profile(ibr_hw_profile_t prof) {
 
     /* Clear fault & retry -> succeeds cleanly, preserves anchor_v1, loads V2 text */
     pctx.ch_fail_open[1] = false;
-    pctx.host.notify_chapter_updated(pctx.host.host_ctx, live_gen, 102u);
+    CHECK(pctx.host.notify_chapter_updated(pctx.host.host_ctx, live_gen, 102u) == IKB_OK);
     CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
     ibr_shell_get_stats(shell, &st);
     sess = ibr_shell_reader_session(shell);
@@ -2369,7 +2381,7 @@ static void run_s6_case2_profile(ibr_hw_profile_t prof) {
     CHECK(ibr_shell_reader_session(shell)->cur.missing);
 
     pctx.ch_ready[1] = true;
-    pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, gen3, 102u, 3600u);
+    CHECK(pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, gen3, 102u, 3600u) == IKB_OK);
     CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
     ibr_shell_get_stats(shell, &st);
     sess = ibr_shell_reader_session(shell);
@@ -2639,7 +2651,8 @@ static void run_s6_case4_profile(ibr_hw_profile_t prof) {
     CHECK(present_after_fail == present_before);
 
     /* Even a stray notification while still suspended MUST drop with zero storage reads */
-    pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen, 102u);
+    CHECK(pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen, 102u)
+          == IKB_ERR_ABORTED);
     ibr_shell_get_stats(shell, &st);
     CHECK(st.stale_notifications_dropped == 1u);
     CHECK(fs_wrap.open_read_calls == open_read_before);
@@ -2688,7 +2701,8 @@ static void run_s6_case4_profile(ibr_hw_profile_t prof) {
     CHECK(pctx.pre_sleep_dropped == 1u);
 
     /* (b) Pre-sleep stale doc_generation host notification */
-    pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen - 1ull, 102u);
+    CHECK(pctx.host.notify_chapter_ready(pctx.host.host_ctx, live_gen - 1ull, 102u)
+          == IKB_ERR_ABORTED);
     CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
 
     ibr_shell_get_stats(shell, &st);
@@ -2820,10 +2834,28 @@ static void run_s6_case5_profile(ibr_hw_profile_t prof) {
     CHECK(ibr_pal_posix_registered_io_count(pal_p) == 0u);
     CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
 
-    /* Part 5B: Dynamic .so plugin unload directly from active reader + post-dlclose poll */
+    /* Part 5B: Dynamic .so plugin unload directly from active reader + post-dlclose poll
+     * + P0-1 blocking IO cancel + sibling unaffected + reload same plugin starts new tasks */
+    char books_dir[560], sample_src[512], sample_dst[620];
+    snprintf(books_dir,  sizeof(books_dir),  "%s/books", tdir);
+    snprintf(sample_src, sizeof(sample_src), "%s/sample_book.ikb", IKB_TESTDATA_DIR);
+    snprintf(sample_dst, sizeof(sample_dst), "%s/books/sample_book.ikb", tdir);
+    CHECK(mkdir(books_dir, 0755) == 0);
+    CHECK(copy_file(sample_src, sample_dst));
+
+    /* Recreate shell with books_dir so local_provider serves as a live sibling */
+    ibr_shell_destroy(shell);
+    scfg.books_dir = books_dir;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+    void *sib_local_ctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, ibr_local_provider_get(), &sib_local_ctx) == IKB_OK);
+    CHECK(ibr_local_provider_book_count(sib_local_ctx) == 1u);
+
     ibr_plugin_t plug;
+    void *plug_ctx = NULL;
     CHECK(ibr_plugin_load(IBR_MOCK_PLUGIN_PATH, &plug) == IKB_OK);
-    CHECK(ibr_shell_add_provider(shell, plug.provider, NULL) == IKB_OK);
+    CHECK(ibr_shell_add_provider(shell, plug.provider, &plug_ctx) == IKB_OK);
+    CHECK(ibr_shell_switch_provider(shell, 1u) == IKB_OK);
     CHECK(ibr_shell_force_present(shell) == IKB_OK);
 
     ev.key = IBR_KEY_SELECT;
@@ -2840,19 +2872,67 @@ static void run_s6_case5_profile(ibr_hw_profile_t prof) {
           && !ibr_shell_reader_session(shell)->cur.missing);
     s6_log_state("Case5", prof, "plugin_in_reader", shell);
 
-    /* Remove plugin directly from active reader -> drains tasks & shuts down before dlclose */
+    /* Start real blocking IO (400 ms safety timeout) on mock_plugin WITHOUT suspend,
+     * then directly remove provider -> prepare_shutdown cancels BEFORE 400 ms! */
+    CHECK(plug.provider->on_action(plug_ctx, 103u) == IKB_OK);
     CHECK(ibr_shell_remove_provider(shell, plug.provider) == IKB_OK);
     ibr_shell_get_stats(shell, &st);
     CHECK(!st.in_reader && st.active_doc_generation == 0ull);
     CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_LIST);
     CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
 
+    typedef void (*mock_stats_fn)(uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+    void *stats_sym = dlsym(plug.dl_handle, "mock_plugin_get_blocking_stats");
+    CHECK(stats_sym != NULL);
+    mock_stats_fn get_mock_stats = NULL;
+    memcpy(&get_mock_stats, &stats_sym, sizeof(get_mock_stats));
+    uint32_t m_cancelled = 0u, m_timed_out = 0u, m_followups = 0u, m_tasks_first = 0u;
+    get_mock_stats(&m_cancelled, &m_timed_out, &m_followups, &m_tasks_first);
+    CHECK(m_cancelled == 1u && m_timed_out == 0u && m_followups == 0u);
+    CHECK(m_tasks_first >= 2u);
+
     ibr_plugin_unload(&plug);
     CHECK(plug.dl_handle == NULL && plug.provider == NULL);
 
     /* Poll after dlclose MUST be a clean no-op with zero calls into unloaded .so */
     CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
+    CHECK(ibr_shell_poll_providers(shell) == IKB_OK);
     s6_log_state("Case5", prof, "after_plugin_unload", shell);
+
+    /* Sibling local_provider MUST still work cleanly! */
+    CHECK(ibr_shell_provider_count(shell) == 1u);
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+    ev.key = IBR_KEY_SELECT;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_READER);
+    CHECK(ibr_shell_reader_session(shell) != NULL && !ibr_shell_reader_session(shell)->cur.missing);
+    ev.key = IBR_KEY_BACK;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+
+    /* Re-loading the exact same .so plugin MUST start fresh tasks cleanly! */
+    CHECK(ibr_plugin_load(IBR_MOCK_PLUGIN_PATH, &plug) == IKB_OK);
+    CHECK(ibr_shell_add_provider(shell, plug.provider, &plug_ctx) == IKB_OK);
+    CHECK(ibr_shell_switch_provider(shell, 1u) == IKB_OK);
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+    ev.key = IBR_KEY_SELECT;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    for (int tries = 0; tries < 20; tries++) {
+        const rd_session_t *ps = ibr_shell_reader_session(shell);
+        if (ps != NULL && !ps->cur.missing) {
+            break;
+        }
+        (void)ibr_shell_step(shell, 50, NULL);
+    }
+    CHECK(ibr_shell_reader_session(shell) != NULL
+          && !ibr_shell_reader_session(shell)->cur.missing);
+    stats_sym = dlsym(plug.dl_handle, "mock_plugin_get_blocking_stats");
+    CHECK(stats_sym != NULL);
+    memcpy(&get_mock_stats, &stats_sym, sizeof(get_mock_stats));
+    uint32_t m_tasks_after = 0u;
+    get_mock_stats(NULL, NULL, NULL, &m_tasks_after);
+    CHECK(m_tasks_after >= 1u);
+    CHECK(ibr_shell_remove_provider(shell, plug.provider) == IKB_OK);
+    ibr_plugin_unload(&plug);
 
     ibr_shell_destroy(shell);
     ibr_pal_mem_stats_t mst;
@@ -2864,6 +2944,818 @@ static void run_s6_case5_profile(ibr_hw_profile_t prof) {
     CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
     ibr_pal_posix_destroy(pal_p);
     g_s6_prov = NULL;
+    rm_rf(tdir);
+}
+
+/* -------------------------------------------------------------------------
+ * 9. Second-Round Host Review Tests (`docs/architecture.md` §7)
+ *    - P0-1: Cancel-before-quiesce (modal direct destroy, active reading
+ *            direct remove + sibling isolation, suspended-then-destroyed
+ *            control, stubborn backend ignoring cancel) on S31 & S3
+ *    - P1-3: Observable reload confirmation & retry on S31 & S3
+ *    - ABI V2: Static & dynamic fail-closed validation
+ * ------------------------------------------------------------------------- */
+enum {
+    P01_EV_TASK_ENTER       = 1,
+    P01_EV_PREPARE_SHUTDOWN = 2,
+    P01_EV_SUSPEND          = 3,
+    P01_EV_CANCEL_RECEIVED  = 4,
+    P01_EV_HELPER_RELEASED  = 5,
+    P01_EV_FOLLOWUP_TASK    = 6,
+    P01_EV_VALID_UI_UPDATE  = 7,
+    P01_EV_TASK_EXIT        = 8,
+    P01_EV_CLOSE_CHAPTER    = 9,
+    P01_EV_ON_CLOSE_DOC     = 10,
+    P01_EV_SHUTDOWN         = 11
+};
+
+typedef struct {
+    ibr_host_t       host;
+    ibr_shell_t     *shell_ref;
+    bool             modal_initial;
+    bool             in_reader;
+    bool             ignore_cancel;
+    uint32_t         release_ms;
+
+    char             ch_paths[2][640];
+    uint32_t         ch_uids[2];
+    uint32_t         live_ch_handles;
+    uint64_t         opened_gen;
+
+    pthread_mutex_t  mu;
+    pthread_cond_t   cv;
+    bool             shutting_down;
+    bool             suspended;
+    bool             cancel_requested;
+    bool             worker_entered;
+    bool             worker_exited;
+    bool             helper_released;
+    bool             stop_helper;
+
+    int              events[32];
+    uint64_t         event_gen[32];
+    uint32_t         event_len;
+    uint32_t         followup_tasks;
+    uint32_t         valid_ui_updates;
+    uint32_t         shutdown_calls;
+    bool             shutdown_saw_worker_exited;
+    bool             on_close_saw_zero_handles;
+    bool             on_close_saw_null_session;
+} p01_ctx_t;
+
+static p01_ctx_t *g_p01_ctx = NULL;
+
+static void p01_record_locked(p01_ctx_t *c, int ev, uint64_t gen) {
+    if (c->event_len < 32u) {
+        c->events[c->event_len]    = ev;
+        c->event_gen[c->event_len] = gen;
+        c->event_len++;
+    }
+}
+
+static int p01_find_ev(const p01_ctx_t *c, int ev) {
+    for (uint32_t i = 0u; i < c->event_len; i++) {
+        if (c->events[i] == ev) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void *p01_safety_releaser_thread(void *raw) {
+    p01_ctx_t *c = (p01_ctx_t *)raw;
+    struct timespec deadline;
+    (void)clock_gettime(CLOCK_REALTIME, &deadline);
+    uint64_t ns = (uint64_t)deadline.tv_nsec + (uint64_t)c->release_ms * 1000000ull;
+    deadline.tv_sec  += (time_t)(ns / 1000000000ull);
+    deadline.tv_nsec  = (long)(ns % 1000000000ull);
+
+    pthread_mutex_lock(&c->mu);
+    while (!c->stop_helper && !c->worker_exited) {
+        int rc = pthread_cond_timedwait(&c->cv, &c->mu, &deadline);
+        if (rc == ETIMEDOUT) {
+            c->helper_released = true;
+            p01_record_locked(c, P01_EV_HELPER_RELEASED, 0ull);
+            pthread_cond_broadcast(&c->cv);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&c->mu);
+    return NULL;
+}
+
+static void p01_followup_job(void *raw) {
+    p01_ctx_t *c = (p01_ctx_t *)raw;
+    pthread_mutex_lock(&c->mu);
+    c->followup_tasks++;
+    p01_record_locked(c, P01_EV_FOLLOWUP_TASK, 0ull);
+    pthread_mutex_unlock(&c->mu);
+}
+
+static void p01_blocking_io_job(void *raw) {
+    p01_ctx_t *c = (p01_ctx_t *)raw;
+    pthread_mutex_lock(&c->mu);
+    c->worker_entered = true;
+    p01_record_locked(c, P01_EV_TASK_ENTER, 0ull);
+    pthread_cond_broadcast(&c->cv);
+
+    if (c->ignore_cancel) {
+        /* Stubborn backend: ignores cancel_requested until helper releases late response */
+        while (!c->helper_released) {
+            pthread_cond_wait(&c->cv, &c->mu);
+        }
+    } else {
+        /* Cancellable backend: wakes immediately on cancel OR on 400 ms safety release */
+        while (!c->cancel_requested && !c->helper_released) {
+            pthread_cond_wait(&c->cv, &c->mu);
+        }
+        if (c->cancel_requested && !c->helper_released) {
+            p01_record_locked(c, P01_EV_CANCEL_RECEIVED, 0ull);
+        }
+    }
+
+    bool can_proceed = (!c->shutting_down && !c->suspended && !c->cancel_requested);
+    if (can_proceed && c->helper_released) {
+        /* Simulates login/shelf follow-up work & UI update if cancel did NOT arrive in time */
+        c->followup_tasks++;
+        p01_record_locked(c, P01_EV_FOLLOWUP_TASK, 0ull);
+        c->valid_ui_updates++;
+        p01_record_locked(c, P01_EV_VALID_UI_UPDATE, 0ull);
+        pthread_mutex_unlock(&c->mu);
+        (void)c->host.pal->task.submit_io(c->host.pal->task.ctx, p01_followup_job, c);
+        pthread_mutex_lock(&c->mu);
+    }
+
+    c->worker_exited = true;
+    p01_record_locked(c, P01_EV_TASK_EXIT, 0ull);
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+static uint32_t p01_src_count(void *ctx) {
+    (void)ctx;
+    return 2u;
+}
+
+static ikb_err_t p01_src_meta(void *ctx, uint32_t idx, rd_chapter_meta_t *out) {
+    p01_ctx_t *c = (p01_ctx_t *)ctx;
+    if (idx >= 2u || out == NULL) return IKB_ERR_NOT_FOUND;
+    memset(out, 0, sizeof(*out));
+    out->chapter_uid   = c->ch_uids[idx];
+    out->text_raw_size = 2048u;
+    out->missing       = false;
+    return IKB_OK;
+}
+
+static ikb_err_t p01_src_open(void *ctx, uint32_t idx, ikc_reader_t *out_ch) {
+    p01_ctx_t *c = (p01_ctx_t *)ctx;
+    if (idx >= 2u) return IKB_ERR_NOT_FOUND;
+    ikb_io_t io;
+    ikb_err_t err = c->host.pal->fs.open_read(c->host.pal->fs.ctx, c->ch_paths[idx], &io);
+    if (err != IKB_OK) return err;
+    err = ikc_open(out_ch, &io, NULL);
+    if (err != IKB_OK) {
+        c->host.pal->fs.close_io(c->host.pal->fs.ctx, &io);
+        return err;
+    }
+    c->live_ch_handles++;
+    return IKB_OK;
+}
+
+static void p01_src_close(void *ctx, uint32_t idx, ikc_reader_t *ch) {
+    (void)idx;
+    p01_ctx_t *c = (p01_ctx_t *)ctx;
+    uint64_t g = c->host.active_doc_generation(c->host.host_ctx);
+    pthread_mutex_lock(&c->mu);
+    p01_record_locked(c, P01_EV_CLOSE_CHAPTER, g);
+    pthread_mutex_unlock(&c->mu);
+    if (ch != NULL && ch->io.ctx != NULL) {
+        c->host.pal->fs.close_io(c->host.pal->fs.ctx, &ch->io);
+        if (c->live_ch_handles > 0u) c->live_ch_handles--;
+    }
+}
+
+static void p01_on_doc_opened(void *doc_ctx, uint64_t doc_gen) {
+    ((p01_ctx_t *)doc_ctx)->opened_gen = doc_gen;
+}
+
+static void p01_on_close_doc(void *doc_ctx) {
+    p01_ctx_t *c = (p01_ctx_t *)doc_ctx;
+    c->on_close_saw_zero_handles = (c->live_ch_handles == 0u);
+    c->on_close_saw_null_session = (c->shell_ref != NULL
+                                    && ibr_shell_reader_session(c->shell_ref) == NULL);
+    uint64_t g = c->host.active_doc_generation(c->host.host_ctx);
+    pthread_mutex_lock(&c->mu);
+    p01_record_locked(c, P01_EV_ON_CLOSE_DOC, g);
+    pthread_mutex_unlock(&c->mu);
+    c->in_reader = false;
+}
+
+static const ibr_doc_hooks_t k_p01_hooks = {
+    p01_on_doc_opened, NULL, NULL, NULL, NULL, p01_on_close_doc
+};
+
+static ikb_err_t p01_init(void **out_ctx, const ibr_host_t *host) {
+    if (out_ctx == NULL || host == NULL
+        || host->api_version < IBR_PROVIDER_API_V2
+        || host->struct_size < (uint32_t)sizeof(ibr_host_t)) {
+        return IKB_ERR_UNSUPPORTED;
+    }
+    p01_ctx_t *c = g_p01_ctx;
+    c->host = *host;
+    *out_ctx = c;
+    return IKB_OK;
+}
+
+static void p01_prepare_shutdown(void *raw) {
+    p01_ctx_t *c = (p01_ctx_t *)raw;
+    if (c == NULL) return;
+    pthread_mutex_lock(&c->mu);
+    c->shutting_down    = true;
+    c->cancel_requested = true;
+    p01_record_locked(c, P01_EV_PREPARE_SHUTDOWN, 0ull);
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+static void p01_suspend(void *raw) {
+    p01_ctx_t *c = (p01_ctx_t *)raw;
+    if (c == NULL) return;
+    pthread_mutex_lock(&c->mu);
+    c->suspended        = true;
+    c->cancel_requested = true;
+    p01_record_locked(c, P01_EV_SUSPEND, 0ull);
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+static void p01_resume(void *raw) {
+    p01_ctx_t *c = (p01_ctx_t *)raw;
+    if (c == NULL) return;
+    pthread_mutex_lock(&c->mu);
+    c->suspended        = false;
+    c->cancel_requested = false;
+    pthread_mutex_unlock(&c->mu);
+}
+
+static void p01_shutdown(void *raw) {
+    p01_ctx_t *c = (p01_ctx_t *)raw;
+    if (c == NULL) return;
+    pthread_mutex_lock(&c->mu);
+    c->shutdown_calls++;
+    c->shutdown_saw_worker_exited = c->worker_exited;
+    p01_record_locked(c, P01_EV_SHUTDOWN, c->host.active_doc_generation(c->host.host_ctx));
+    pthread_mutex_unlock(&c->mu);
+}
+
+static ikb_err_t p01_describe(void *raw, ibr_view_desc_t *out) {
+    p01_ctx_t *c = (p01_ctx_t *)raw;
+    memset(out, 0, sizeof(*out));
+    if (c->in_reader) {
+        out->kind                           = IBR_VIEW_READER;
+        out->reader.source.chapter_count    = p01_src_count;
+        out->reader.source.chapter_meta     = p01_src_meta;
+        out->reader.source.open_chapter     = p01_src_open;
+        out->reader.source.close_chapter    = p01_src_close;
+        out->reader.source.ctx              = c;
+        out->reader.initial_pos.chapter_uid = c->ch_uids[0];
+        out->reader.book_title              = "P01Book";
+        out->reader.hooks                   = &k_p01_hooks;
+        out->reader.doc_ctx                 = c;
+        return IKB_OK;
+    }
+    if (c->modal_initial) {
+        out->kind                    = IBR_VIEW_MODAL;
+        out->modal.title             = "扫码登录中";
+        out->modal.body              = "正在长轮询扫码状态...";
+        out->modal.progress_permille = 500;
+        return IKB_OK;
+    }
+    out->kind         = IBR_VIEW_LIST;
+    out->list.heading = "P01List";
+    return IKB_OK;
+}
+
+static const ibr_provider_t k_p01_provider = {
+    "p01_mock", "P01MockProvider", IBR_PROVIDER_API_V2,
+    p01_init, p01_suspend, p01_resume, p01_shutdown,
+    p01_describe, NULL, NULL, NULL, NULL,
+    (uint32_t)sizeof(ibr_provider_t), p01_prepare_shutdown
+};
+
+/* Sibling tracker to prove ibr_shell_remove_provider ONLY cancels target! */
+typedef struct {
+    uint32_t prepare_shutdown_calls;
+    uint32_t shutdown_calls;
+} p01_sibling_ctx_t;
+
+static p01_sibling_ctx_t *g_p01_sib = NULL;
+
+static ikb_err_t p01_sib_init(void **out, const ibr_host_t *host) {
+    if (out == NULL || host == NULL
+        || host->api_version < IBR_PROVIDER_API_V2
+        || host->struct_size < (uint32_t)sizeof(ibr_host_t)) {
+        return IKB_ERR_UNSUPPORTED;
+    }
+    *out = g_p01_sib;
+    return IKB_OK;
+}
+
+static void p01_sib_prepare_shutdown(void *raw) {
+    ((p01_sibling_ctx_t *)raw)->prepare_shutdown_calls++;
+}
+
+static void p01_sib_shutdown(void *raw) {
+    ((p01_sibling_ctx_t *)raw)->shutdown_calls++;
+}
+
+static ikb_err_t p01_sib_describe(void *raw, ibr_view_desc_t *out) {
+    (void)raw;
+    memset(out, 0, sizeof(*out));
+    out->kind         = IBR_VIEW_LIST;
+    out->list.heading = "SiblingProvider";
+    return IKB_OK;
+}
+
+static const ibr_provider_t k_p01_sibling_provider = {
+    "p01_sib", "P01Sibling", IBR_PROVIDER_API_V2,
+    p01_sib_init, NULL, NULL, p01_sib_shutdown,
+    p01_sib_describe, NULL, NULL, NULL, NULL,
+    (uint32_t)sizeof(ibr_provider_t), p01_sib_prepare_shutdown
+};
+
+static void run_p01_scenario(ibr_hw_profile_t prof,
+                             bool modal_initial,
+                             bool direct_remove,
+                             bool suspend_first,
+                             bool ignore_cancel) {
+    char tdir[512];
+    make_temp_dir((prof == IBR_PROFILE_S31) ? "p01_s31" : "p01_s3", tdir, sizeof(tdir));
+
+    p01_ctx_t pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    pthread_mutex_init(&pctx.mu, NULL);
+    pthread_cond_init(&pctx.cv, NULL);
+    pctx.modal_initial = modal_initial;
+    pctx.in_reader     = !modal_initial;
+    pctx.ignore_cancel = ignore_cancel;
+    pctx.release_ms    = ignore_cancel ? 80u : 400u;
+    pctx.ch_uids[0]    = 101u;
+    pctx.ch_uids[1]    = 102u;
+    snprintf(pctx.ch_paths[0], sizeof(pctx.ch_paths[0]), "%s/c101.ikc", tdir);
+    snprintf(pctx.ch_paths[1], sizeof(pctx.ch_paths[1]), "%s/c102.ikc", tdir);
+    CHECK(write_test_ikc_file(pctx.ch_paths[0], 101u, "P01 chapter 101 line.", 40u));
+    CHECK(write_test_ikc_file(pctx.ch_paths[1], 102u, "P01 chapter 102 line.", 40u));
+    g_p01_ctx = &pctx;
+
+    p01_sibling_ctx_t sib;
+    memset(&sib, 0, sizeof(sib));
+    g_p01_sib = &sib;
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, prof);
+    pcfg.manual_io_mode = false;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal = &pal;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+    pctx.shell_ref = shell;
+
+    if (direct_remove) {
+        CHECK(ibr_shell_add_provider(shell, &k_p01_sibling_provider, NULL) == IKB_OK);
+    }
+    CHECK(ibr_shell_add_provider(shell, &k_p01_provider, NULL) == IKB_OK);
+    if (direct_remove) {
+        CHECK(ibr_shell_switch_provider(shell, 1u) == IKB_OK);
+    }
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+
+    if (modal_initial) {
+        CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_MODAL);
+    } else {
+        CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_READER);
+        CHECK(ibr_pal_posix_open_file_count(pal_p) >= 1u);
+    }
+
+    /* Submit blocking IO job and wait until worker thread is actually blocked */
+    CHECK(pal.task.submit_io(pal.task.ctx, p01_blocking_io_job, &pctx) == IKB_OK);
+    pthread_mutex_lock(&pctx.mu);
+    while (!pctx.worker_entered) {
+        pthread_cond_wait(&pctx.cv, &pctx.mu);
+    }
+    pthread_mutex_unlock(&pctx.mu);
+
+    /* Spawn 400 ms (or 80 ms stubborn) safety releaser thread */
+    pthread_t helper_tid;
+    CHECK(pthread_create(&helper_tid, NULL, p01_safety_releaser_thread, &pctx) == 0);
+
+    if (suspend_first) {
+        ibr_event_t sev = { IBR_EVT_SUSPEND, IBR_KEY_NONE, 0, 0 };
+        CHECK(ibr_shell_handle_event(shell, &sev, NULL) == IKB_OK);
+        CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    }
+
+    if (direct_remove) {
+        CHECK(ibr_shell_remove_provider(shell, &k_p01_provider) == IKB_OK);
+        /* Sibling provider MUST NOT have been cancelled or shut down! */
+        CHECK(sib.prepare_shutdown_calls == 0u);
+        CHECK(sib.shutdown_calls == 0u);
+        CHECK(ibr_shell_provider_count(shell) == 1u);
+        CHECK(ibr_shell_force_present(shell) == IKB_OK);
+        ibr_shell_destroy(shell);
+        CHECK(sib.prepare_shutdown_calls == 1u);
+        CHECK(sib.shutdown_calls == 1u);
+    } else {
+        ibr_shell_destroy(shell);
+    }
+
+    /* Stop & join safety releaser thread before destroying mutex/condvar */
+    pthread_mutex_lock(&pctx.mu);
+    pctx.stop_helper = true;
+    pthread_cond_broadcast(&pctx.cv);
+    pthread_mutex_unlock(&pctx.mu);
+    (void)pthread_join(helper_tid, NULL);
+
+    /* Assert exact event ordering & zero follow-up work / UI updates */
+    int i_enter    = p01_find_ev(&pctx, P01_EV_TASK_ENTER);
+    int i_prep     = p01_find_ev(&pctx, P01_EV_PREPARE_SHUTDOWN);
+    int i_sus      = p01_find_ev(&pctx, P01_EV_SUSPEND);
+    int i_cancel   = p01_find_ev(&pctx, P01_EV_CANCEL_RECEIVED);
+    int i_release  = p01_find_ev(&pctx, P01_EV_HELPER_RELEASED);
+    int i_exit     = p01_find_ev(&pctx, P01_EV_TASK_EXIT);
+    int i_close_ch = p01_find_ev(&pctx, P01_EV_CLOSE_CHAPTER);
+    int i_on_close = p01_find_ev(&pctx, P01_EV_ON_CLOSE_DOC);
+    int i_shut     = p01_find_ev(&pctx, P01_EV_SHUTDOWN);
+
+    CHECK(i_enter >= 0 && i_prep >= 0 && i_exit >= 0 && i_shut >= 0);
+    CHECK(pctx.shutdown_calls == 1u);
+    CHECK(pctx.shutdown_saw_worker_exited);
+    CHECK(pctx.followup_tasks == 0u);
+    CHECK(pctx.valid_ui_updates == 0u);
+    CHECK(i_exit < i_shut);
+
+    if (!ignore_cancel) {
+        CHECK(!pctx.helper_released);
+        CHECK(i_release < 0);
+        CHECK(i_cancel >= 0);
+        int i_first_cancel_hook = suspend_first ? i_sus : i_prep;
+        CHECK(i_first_cancel_hook >= 0);
+        CHECK(i_enter < i_first_cancel_hook);
+        CHECK(i_first_cancel_hook < i_cancel);
+        CHECK(i_cancel < i_exit);
+    } else {
+        CHECK(pctx.helper_released);
+        CHECK(i_enter < i_prep && i_prep < i_release && i_release < i_exit && i_exit < i_shut);
+    }
+
+    if (!modal_initial) {
+        CHECK(i_close_ch >= 0 && i_on_close >= 0);
+        CHECK(i_prep < i_close_ch && i_close_ch < i_on_close && i_on_close < i_shut);
+        CHECK(pctx.event_gen[(uint32_t)i_close_ch] == 0ull);
+        CHECK(pctx.event_gen[(uint32_t)i_on_close] == 0ull);
+        CHECK(pctx.on_close_saw_zero_handles && pctx.on_close_saw_null_session);
+    }
+
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.fast_live_blocks == 0u);
+    CHECK(mst.large_live_bytes == 0u && mst.large_live_blocks == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    CHECK(ibr_pal_posix_registered_io_count(pal_p) == 0u);
+    CHECK(ibr_pal_posix_pending_io_count(pal_p) == 0u);
+
+    ibr_pal_posix_destroy(pal_p);
+    pthread_cond_destroy(&pctx.cv);
+    pthread_mutex_destroy(&pctx.mu);
+    g_p01_ctx = NULL;
+    g_p01_sib = NULL;
+    rm_rf(tdir);
+}
+
+static void run_s7_p1_3_profile(ibr_hw_profile_t prof) {
+    char tdir[512];
+    make_temp_dir((prof == IBR_PROFILE_S31) ? "p13_s31" : "p13_s3", tdir, sizeof(tdir));
+
+    s6_prov_ctx_t pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    CHECK(s6_prepare_chapters(tdir, &pctx,
+                              "Chapter 101 intro cached content.",
+                              "Chapter 102 P1-3 retryable reload target body line.",
+                              "Chapter 103 cached next chapter text.",
+                              true));
+    pctx.ch_ready[0]              = true;
+    pctx.ch_ready[1]              = false; /* 102 starts as missing placeholder */
+    pctx.ch_ready[2]              = true;
+    pctx.auto_queue_io_on_missing = false;
+    g_s6_prov                     = &pctx;
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, prof);
+    pcfg.manual_io_mode = true;
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal = &pal;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+    pctx.shell_ref = shell;
+    CHECK(ibr_shell_add_provider(shell, &k_s6_provider, NULL) == IKB_OK);
+
+    /* Open parked on missing placeholder 102 with initial offset = 120 */
+    pctx.in_reader   = true;
+    pctx.init_uid    = 102u;
+    pctx.init_offset = 120u;
+    pctx.prov_token  = 1ull;
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+
+    ibr_shell_stats_t st;
+    ibr_shell_get_stats(shell, &st);
+    uint64_t gen1 = st.active_doc_generation;
+    CHECK(gen1 == 1ull);
+    const rd_session_t *sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && sess->cur.missing && sess->anchor_offset == 120u);
+
+    rd_fb_t fb_ph;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_ph, NULL, NULL));
+    size_t fb_bytes = (size_t)fb_ph.stride * (size_t)fb_ph.height;
+    uint64_t hash_ph = fnv1a_bytes(fb_ph.pixels, fb_bytes);
+
+    /* (1) Still missing on source -> MUST return IKB_ERR_NOT_FOUND, restore anchor 120, ok=0 */
+    CHECK(pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, gen1, 102u, 3600u)
+          == IKB_ERR_NOT_FOUND);
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.chapter_reloads_ok == 0u && st.chapter_reloads_failed == 1u);
+    CHECK(st.last_reload_err == IKB_ERR_NOT_FOUND);
+    CHECK(sess != NULL && sess->cur.missing && sess->anchor_offset == 120u);
+
+    /* (2) Ready on disk, first reload fails with IKB_ERR_IO -> non-OK return, state unchanged */
+    pctx.ch_ready[1]     = true;
+    pctx.ch_fail_open[1] = true;
+    CHECK(pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, gen1, 102u, 3600u)
+          == IKB_ERR_IO);
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.chapter_reloads_ok == 0u && st.chapter_reloads_failed == 2u);
+    CHECK(st.last_reload_err == IKB_ERR_IO);
+    CHECK(sess != NULL && sess->cur.missing && sess->anchor_offset == 120u);
+    rd_fb_t fb_fail;
+    CHECK(ibr_pal_posix_get_last_frame(pal_p, &fb_fail, NULL, NULL));
+    CHECK(fnv1a_bytes(fb_fail.pixels, fb_bytes) == hash_ph);
+
+    /* (3) Second retry with exact same target succeeds -> IKB_OK, page covers 3600 */
+    pctx.ch_fail_open[1] = false;
+    CHECK(pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, gen1, 102u, 3600u)
+          == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.chapter_reloads_ok == 1u && st.last_reload_err == IKB_OK);
+    CHECK(sess != NULL && !sess->cur.missing && sess->cur.chapter_uid == 102u);
+    rd_page_info_t pinfo;
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(pinfo.page_index > 0u);
+    CHECK(3600u >= pinfo.text_offset && 3600u < pinfo.text_end_offset);
+    uint32_t anchor_at_3600 = sess->anchor_offset;
+    uint32_t page_at_3600   = sess->cur_page;
+
+    /* (4) Already-readable chapter: fail first at 5200 -> old page/anchor unchanged; retry OK */
+    pctx.ch_fail_open[1] = true;
+    CHECK(pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, gen1, 102u, 5200u)
+          == IKB_ERR_IO);
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.chapter_reloads_ok == 1u && st.chapter_reloads_failed == 3u);
+    CHECK(sess->anchor_offset == anchor_at_3600 && sess->cur_page == page_at_3600);
+
+    pctx.ch_fail_open[1] = false;
+    CHECK(pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, gen1, 102u, 5200u)
+          == IKB_OK);
+    CHECK(ibr_shell_present_if_needed(shell) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    sess = ibr_shell_reader_session(shell);
+    CHECK(st.chapter_reloads_ok == 2u && st.last_reload_err == IKB_OK);
+    CHECK(rd_session_get_page_info(sess, &pinfo) == IKB_OK);
+    CHECK(5200u >= pinfo.text_offset && 5200u < pinfo.text_end_offset);
+
+    /* (5) Switch chapter 102 -> 103: ready_at(gen1, 102, 1200) MUST return IKB_ERR_ABORTED! */
+    ibr_event_t ev = { IBR_EVT_KEY, IBR_KEY_NEXT, 0, 0 };
+    for (int step = 0; step < 32; step++) {
+        sess = ibr_shell_reader_session(shell);
+        if (sess != NULL && sess->cur.chapter_uid == 103u) {
+            break;
+        }
+        CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    }
+    sess = ibr_shell_reader_session(shell);
+    CHECK(sess != NULL && sess->cur.chapter_uid == 103u);
+    uint32_t anchor_103 = sess->anchor_offset;
+    uint32_t ok_before_switch = st.chapter_reloads_ok;
+
+    CHECK(pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, gen1, 102u, 1200u)
+          == IKB_ERR_ABORTED);
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.chapter_reloads_ok == ok_before_switch);
+    CHECK(ibr_shell_reader_session(shell)->cur.chapter_uid == 103u);
+    CHECK(ibr_shell_reader_session(shell)->anchor_offset == anchor_103);
+
+    /* Non-anchor notify_chapter_ready on non-current 102 still returns IKB_OK without reload */
+    CHECK(pctx.host.notify_chapter_ready(pctx.host.host_ctx, gen1, 102u) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.chapter_reloads_ok == ok_before_switch);
+
+    /* (6) Reopen document -> old gen1 notification MUST return IKB_ERR_ABORTED without reload */
+    ev.key = IBR_KEY_BACK;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    pctx.in_reader   = true;
+    pctx.init_uid    = 102u;
+    pctx.init_offset = 0u;
+    pctx.prov_token  = 2ull;
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.active_doc_generation == 2ull);
+    uint32_t stale_before = st.stale_notifications_dropped;
+    uint32_t ok_before_reopen = st.chapter_reloads_ok;
+
+    CHECK(pctx.host.notify_chapter_ready_at(pctx.host.host_ctx, gen1, 102u, 3600u)
+          == IKB_ERR_ABORTED);
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.stale_notifications_dropped == stale_before + 1u);
+    CHECK(st.chapter_reloads_ok == ok_before_reopen);
+    CHECK(ibr_shell_reader_session(shell)->cur_page == 0u);
+
+    ibr_shell_destroy(shell);
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_blocks == 0u && mst.large_live_blocks == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
+    g_s6_prov = NULL;
+    rm_rf(tdir);
+}
+
+static uint32_t g_abi_bad_init_calls = 0u;
+
+static ikb_err_t abi_bad_init(void **out_ctx, const ibr_host_t *host) {
+    (void)out_ctx;
+    (void)host;
+    g_abi_bad_init_calls++;
+    return IKB_OK;
+}
+
+static ikb_err_t abi_bad_describe(void *ctx, ibr_view_desc_t *out) {
+    (void)ctx;
+    memset(out, 0, sizeof(*out));
+    out->kind = IBR_VIEW_LIST;
+    return IKB_OK;
+}
+
+static void test_s7_abi_v2_static_and_dynamic_validation(void) {
+    char tdir[512];
+    make_temp_dir("abi_v2", tdir, sizeof(tdir));
+    char books_dir[560], cache_dir[560], sample_src[512], sample_dst[620];
+    snprintf(books_dir,  sizeof(books_dir),  "%s/books", tdir);
+    snprintf(cache_dir,  sizeof(cache_dir),  "%s/cache", tdir);
+    snprintf(sample_src, sizeof(sample_src), "%s/sample_book.ikb", IKB_TESTDATA_DIR);
+    snprintf(sample_dst, sizeof(sample_dst), "%s/books/sample_book.ikb", tdir);
+    CHECK(mkdir(books_dir, 0755) == 0);
+    CHECK(mkdir(cache_dir, 0755) == 0);
+    CHECK(copy_file(sample_src, sample_dst));
+
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    ibr_pal_posix_t *pal_p = NULL;
+    ibr_pal_t pal;
+    CHECK(ibr_pal_posix_init(&pal_p, &pcfg, &pal) == IKB_OK);
+
+    ibr_shell_cfg_t scfg;
+    ibr_shell_cfg_default(&scfg);
+    scfg.pal       = &pal;
+    scfg.books_dir = books_dir;
+    scfg.cache_dir = cache_dir;
+    ibr_shell_t *shell = NULL;
+    CHECK(ibr_shell_create(&shell, &scfg) == IKB_OK);
+
+    /* Verify host V2 ABI header fields */
+    const ibr_host_t *h = ibr_shell_host(shell);
+    CHECK(h != NULL);
+    CHECK(h->api_version == IBR_PROVIDER_API_V2);
+    CHECK(h->struct_size == (uint32_t)sizeof(ibr_host_t));
+
+    /* Mount local_provider baseline */
+    void *local_ctx = NULL;
+    CHECK(ibr_shell_add_provider(shell, ibr_local_provider_get(), &local_ctx) == IKB_OK);
+    CHECK(ibr_local_provider_book_count(local_ctx) == 1u);
+
+    /* Verify local_provider::init rejects undersized/old host BEFORE copying *host */
+    ibr_host_t bad_host;
+    memset(&bad_host, 0, sizeof(bad_host));
+    bad_host.api_version = IBR_PROVIDER_API_V1;
+    bad_host.struct_size = (uint32_t)sizeof(ibr_host_t);
+    void *dummy_ctx = NULL;
+    CHECK(ibr_local_provider_get()->init(&dummy_ctx, &bad_host) == IKB_ERR_UNSUPPORTED);
+    CHECK(dummy_ctx == NULL);
+
+    bad_host.api_version = IBR_PROVIDER_API_V2;
+    bad_host.struct_size = (uint32_t)sizeof(ibr_host_t) - 8u;
+    CHECK(ibr_local_provider_get()->init(&dummy_ctx, &bad_host) == IKB_ERR_UNSUPPORTED);
+    CHECK(dummy_ctx == NULL);
+
+    /* Static ABI validator checks (fail-closed pre-init) */
+    g_abi_bad_init_calls = 0u;
+    CHECK(ibr_shell_add_provider(shell, NULL, &dummy_ctx) == IKB_ERR_FORMAT);
+
+    ibr_provider_t missing_id;
+    memset(&missing_id, 0, sizeof(missing_id));
+    missing_id.display_name  = "NoId";
+    missing_id.api_version   = IBR_PROVIDER_API_V2;
+    missing_id.init          = abi_bad_init;
+    missing_id.describe_view = abi_bad_describe;
+    missing_id.struct_size   = (uint32_t)sizeof(ibr_provider_t);
+    CHECK(ibr_shell_add_provider(shell, &missing_id, &dummy_ctx) == IKB_ERR_FORMAT);
+
+    ibr_provider_t v1_prov;
+    memset(&v1_prov, 0, sizeof(v1_prov));
+    v1_prov.id            = "legacy_v1";
+    v1_prov.display_name  = "LegacyV1";
+    v1_prov.api_version   = IBR_PROVIDER_API_V1;
+    v1_prov.init          = abi_bad_init;
+    v1_prov.describe_view = abi_bad_describe;
+    CHECK(ibr_shell_add_provider(shell, &v1_prov, &dummy_ctx) == IKB_ERR_UNSUPPORTED);
+
+    ibr_provider_t short_v2 = v1_prov;
+    short_v2.id          = "short_v2";
+    short_v2.api_version = IBR_PROVIDER_API_V2;
+    short_v2.struct_size = (uint32_t)sizeof(ibr_provider_t) - 8u;
+    CHECK(ibr_shell_add_provider(shell, &short_v2, &dummy_ctx) == IKB_ERR_UNSUPPORTED);
+
+    ibr_provider_t future_v99 = short_v2;
+    future_v99.api_version = 99u;
+    future_v99.struct_size = (uint32_t)sizeof(ibr_provider_t);
+    CHECK(ibr_shell_add_provider(shell, &future_v99, &dummy_ctx) == IKB_ERR_UNSUPPORTED);
+
+    CHECK(g_abi_bad_init_calls == 0u);
+    CHECK(ibr_shell_provider_count(shell) == 1u);
+
+    /* local_provider unaffected -> still opens & renders book cleanly */
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+    ibr_event_t ev = { IBR_EVT_KEY, IBR_KEY_SELECT, 0, 0 };
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    CHECK(ibr_shell_active_view_kind(shell) == IBR_VIEW_READER);
+    ev.key = IBR_KEY_BACK;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+
+    /* Compatible V2 dynamic plugin loads cleanly afterward & supports ready_at + stale drop */
+    ibr_plugin_t plug;
+    void *plug_ctx = NULL;
+    CHECK(ibr_plugin_load(IBR_MOCK_PLUGIN_PATH, &plug) == IKB_OK);
+    CHECK(ibr_shell_add_provider(shell, plug.provider, &plug_ctx) == IKB_OK);
+    CHECK(ibr_shell_provider_count(shell) == 2u);
+    CHECK(ibr_shell_switch_provider(shell, 1u) == IKB_OK);
+    CHECK(plug.provider->on_action(plug_ctx, 101u) == IKB_OK); /* ready_at offset 2400 */
+    CHECK(ibr_shell_force_present(shell) == IKB_OK);
+
+    ev.key = IBR_KEY_SELECT;
+    CHECK(ibr_shell_handle_event(shell, &ev, NULL) == IKB_OK);
+    for (int tries = 0; tries < 20; tries++) {
+        const rd_session_t *ps = ibr_shell_reader_session(shell);
+        if (ps != NULL && !ps->cur.missing) {
+            break;
+        }
+        (void)ibr_shell_step(shell, 50, NULL);
+    }
+    const rd_session_t *ps = ibr_shell_reader_session(shell);
+    CHECK(ps != NULL && !ps->cur.missing);
+    rd_page_info_t pinfo;
+    CHECK(rd_session_get_page_info(ps, &pinfo) == IKB_OK);
+    CHECK(pinfo.page_index > 0u);
+    CHECK(2400u >= pinfo.text_offset && 2400u < pinfo.text_end_offset);
+
+    /* Stale gen notification inside V2 plugin MUST return IKB_ERR_ABORTED */
+    CHECK(plug.provider->on_action(plug_ctx, 102u) == IKB_ERR_ABORTED);
+    ibr_shell_stats_t st;
+    ibr_shell_get_stats(shell, &st);
+    CHECK(st.stale_notifications_dropped == 1u);
+
+    CHECK(ibr_shell_remove_provider(shell, plug.provider) == IKB_OK);
+    ibr_plugin_unload(&plug);
+    ibr_shell_destroy(shell);
+
+    ibr_pal_mem_stats_t mst;
+    ibr_pal_posix_mem_stats(pal_p, &mst);
+    CHECK(mst.fast_live_bytes == 0u && mst.fast_live_blocks == 0u);
+    CHECK(mst.large_live_bytes == 0u && mst.large_live_blocks == 0u);
+    CHECK(ibr_pal_posix_open_file_count(pal_p) == 0u);
+    CHECK(ibr_pal_posix_registered_io_count(pal_p) == 0u);
+    ibr_pal_posix_destroy(pal_p);
     rm_rf(tdir);
 }
 
@@ -2890,6 +3782,25 @@ static void test_s6_case4_publish_suspend_failed_remount_and_resume(void) {
 static void test_s6_case5_close_doc_and_plugin_unload_ordering(void) {
     run_s6_case5_profile(IBR_PROFILE_S31);
     run_s6_case5_profile(IBR_PROFILE_S3);
+
+    /* §7 P0-1 matrix across BOTH S31 and S3 profiles:
+     * 1) Modal initial view + direct ibr_shell_destroy (no suspend)
+     * 2) Active reading + sibling + direct ibr_shell_remove_provider (no suspend)
+     * 3) Active reading + suspended-then-destroyed control path
+     * 4) Stubborn backend ignoring cancel (modal direct destroy + reader direct remove) */
+    const ibr_hw_profile_t profs[2] = { IBR_PROFILE_S31, IBR_PROFILE_S3 };
+    for (size_t i = 0u; i < 2u; i++) {
+        run_p01_scenario(profs[i], true,  false, false, false);
+        run_p01_scenario(profs[i], false, true,  false, false);
+        run_p01_scenario(profs[i], false, false, true,  false);
+        run_p01_scenario(profs[i], true,  false, false, true);
+        run_p01_scenario(profs[i], false, true,  false, true);
+    }
+}
+
+static void test_s7_p1_3_observable_reload_confirmation(void) {
+    run_s7_p1_3_profile(IBR_PROFILE_S31);
+    run_s7_p1_3_profile(IBR_PROFILE_S3);
 }
 
 int main(void) {
@@ -2906,6 +3817,8 @@ int main(void) {
     RUN_TEST(test_s6_case3_blocked_io_does_not_block_cached_turns);
     RUN_TEST(test_s6_case4_publish_suspend_failed_remount_and_resume);
     RUN_TEST(test_s6_case5_close_doc_and_plugin_unload_ordering);
+    RUN_TEST(test_s7_p1_3_observable_reload_confirmation);
+    RUN_TEST(test_s7_abi_v2_static_and_dynamic_validation);
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "FAILED: %d / %d test groups failed\n", g_tests_failed, g_tests_run);
