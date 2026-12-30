@@ -128,7 +128,8 @@ static void shell_prerender_worker_fn(void *arg) {
                                        sh->session.clock_ctx);
         sl->valid = (err == IKB_OK);
         if (sl->valid) {
-            sh->prerender_jobs_done++;
+            (void)atomic_fetch_add_explicit(&sh->prerender_jobs_done, 1u,
+                                            memory_order_relaxed);
         }
     }
 }
@@ -1646,7 +1647,8 @@ void ibr_shell_get_stats(const ibr_shell_t *sh, ibr_shell_stats_t *out_stats) {
     out_stats->chapter_reloads_ok          = sh->chapter_reloads_ok;
     out_stats->chapter_reloads_failed      = sh->chapter_reloads_failed;
     out_stats->prerender_hits              = sh->prerender_hits;
-    out_stats->prerender_jobs_done         = sh->prerender_jobs_done;
+    out_stats->prerender_jobs_done         = atomic_load_explicit(&sh->prerender_jobs_done,
+                                                                  memory_order_relaxed);
     out_stats->last_reload_err             = sh->last_reload_err;
     out_stats->in_reader                   = sh->in_reader;
     out_stats->sheet_open                  = (sh->sheet_mode != IBR_SHEET_CLOSED);

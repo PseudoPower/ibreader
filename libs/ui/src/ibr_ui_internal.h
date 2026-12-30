@@ -2,6 +2,7 @@
 #define IBR_UI_INTERNAL_H
 
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -206,7 +207,7 @@ struct ibr_shell_s {
     uint32_t              chapter_reloads_ok;
     uint32_t              chapter_reloads_failed;
     uint32_t              prerender_hits;
-    uint32_t              prerender_jobs_done;
+    _Atomic uint32_t      prerender_jobs_done;
     ikb_err_t             last_reload_err;
 };
 
