@@ -104,6 +104,13 @@ ikb_err_t ibr_lvgl_shell_create(ibr_lvgl_shell_t **out_shell, const ibr_lvgl_cfg
     lv_obj_set_style_bg_opa(sh->reader_chrome, LV_OPA_TRANSP, 0);
     lv_obj_clear_flag(sh->reader_chrome, LV_OBJ_FLAG_CLICKABLE);
 
+    /* Pre-configure reader viewport before the first book opens so rd_session_open()
+     * lays out the chapter once with the exact fullscreen + footer reserve geometry. */
+    ibr_reader_prefs_t init_prefs;
+    ibr_core_get_reader_prefs(sh->core, &init_prefs);
+    uint16_t init_reserve = init_prefs.show_footer ? (uint16_t)ibr_lv_sy(sh, 44) : 0u;
+    (void)ibr_core_set_reader_viewport(sh->core, sh->disp_w, sh->disp_h, init_reserve);
+
     *out_shell = sh;
     return IKB_OK;
 }
