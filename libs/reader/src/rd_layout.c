@@ -546,8 +546,12 @@ static bool next_token(const rd_segment_t *seg, rd_cursor_t *cursor, rd_tok_t *t
         cursor->pos += (uint32_t)adv_bytes;
         if (rd_is_default_ignorable(cp)) continue;
 
-        uint8_t style_flags = rd_inline_style_at(view, seg->first_span, pos, seg->base_flags);
-        const rd_face_t *face = rd_resolve_face(B->font, L->cfg.base_size_px,
+        uint8_t style_flags = (view->span_count > 0u)
+                            ? rd_inline_style_at(view, seg->first_span, pos, seg->base_flags)
+                            : seg->base_flags;
+        const rd_face_t *face = (style_flags == seg->base_flags && seg->base_face != NULL)
+                              ? seg->base_face
+                              : rd_resolve_face(B->font, L->cfg.base_size_px,
                                                 style_flags, ps->heading_level, seg->base_face);
         if (cp == 0xFFFCu) {
             cursor->prev_scalar = 0u;
@@ -810,12 +814,16 @@ static void finalize_text_item(rd_build_ctx_t *B,
         && (m.space_count > 0u || m.cjk_gap_count > 0u)) {
         it->flags    = (uint8_t)(it->flags | RD_ITEM_FLAG_JUSTIFY);
         it->extra_px = (int16_t)slack;
-        rd_line_metrics_t jm;
-        if (rd_shape_line_ex(L, it, B->font, &B->para, NULL, NULL, &jm) == IKB_OK) {
-            it->w = jm.total_w;
-        } else {
-            it->w = line_avail_w;
+        /* Matches rd_shape_line_ex() justification width math without re-shaping the line. */
+        int32_t max_per_sp  = (int32_t)L->normal_em_width / 2;
+        int32_t max_sp_tot  = (int32_t)m.space_count * max_per_sp;
+        int32_t space_slack = (slack <= max_sp_tot) ? slack : max_sp_tot;
+        int32_t cjk_slack   = (m.cjk_gap_count > 0u) ? (slack - space_slack) : 0;
+        int32_t final_w     = (int32_t)m.total_w + space_slack + cjk_slack;
+        if (final_w > 32767) {
+            final_w = 32767;
         }
+        it->w = (int16_t)final_w;
         return;
     }
 

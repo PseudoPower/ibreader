@@ -22,15 +22,15 @@ extern "C" {
  * or a host's custom native UI) drives `ibr_core_t` through semantic actions
  * and renders `ibr_core_current_view()` + `ibr_core_render_reader_page()`.
  * ------------------------------------------------------------------------- */
-#define IBR_CORE_MAX_PROVIDERS 8u
-#define IBR_CORE_MIN_FONT_PX   12u
-#define IBR_CORE_MAX_FONT_PX   72u
-#define IBR_CORE_FONT_STEP_PX  2u
+#define IBR_CORE_MAX_PROVIDERS     8u
+#define IBR_CORE_MIN_FONT_PX       12u
+#define IBR_CORE_MAX_FONT_PX       72u
+#define IBR_CORE_FONT_STEP_PX      2u
+#define IBR_CORE_MAX_FONT_FILE_LEN 128u
 
 typedef struct ibr_core_s ibr_core_t;
 
-/* Rich E-Ink reading layout preferences (parity with 470 LVGL reader).
- * Preset 1 ("标准") matches `rd_layout_cfg_default()` exactly. */
+/* Rich E-Ink reading layout preferences (portable across all ibreader hosts). */
 typedef struct {
     uint16_t font_size_px;     /* 12..72 (default 28 or host-configured) */
     uint8_t  line_gap_preset;  /* 0=紧凑, 1=标准, 2=宽松, 3=特宽 */
@@ -40,14 +40,24 @@ typedef struct {
     bool     justify_enabled;  /* true=两端对齐, false=左对齐 */
     uint8_t  image_mode;       /* rd_image_mode_t: 0..3 */
     bool     antialias;        /* true=灰阶抗锯齿, false=黑白字 */
+    uint8_t  aa_strength;      /* 0=弱, 1=中(默认), 2=强 */
     bool     show_footer;      /* false=沉浸阅读, true=显示底部页脚 */
     bool     prefetch_next;    /* true=下一章预载已开, false=关闭 */
+    /* Optional exact pixel overrides (-1 = follow preset above) */
+    int16_t  line_gap_px;      /* -1 or 0..200 */
+    int16_t  para_gap_px;      /* -1 or 0..200 */
+    int16_t  margin_h_px;      /* -1 or 0..200 */
+    int16_t  margin_v_px;      /* -1 or 0..200 */
+    int16_t  cjk_latin_gap_px; /* -1 (auto em/5) or 0..64 (default 0) */
+    /* Optional font filename (e.g. "@rom.ttf" or "foo.ttf"); empty = host auto */
+    char     font_file[IBR_CORE_MAX_FONT_FILE_LEN];
 } ibr_reader_prefs_t;
 
 typedef struct {
     const ibr_pal_t     *pal;
     const char          *books_dir;
     const char          *cache_dir;
+    const char          *config_path;           /* optional ibreader.conf path; NULL = in-memory */
     ibr_reader_prefs_t   initial_prefs;         /* font_size_px==0 -> defaults */
     uint16_t             full_refresh_interval; /* 0 -> 12 fast turns */
     uint16_t             reader_bottom_reserve; /* min bottom margin for footer chrome */
@@ -72,6 +82,11 @@ typedef struct {
 } ibr_core_stats_t;
 
 void      ibr_reader_prefs_default(ibr_reader_prefs_t *out_prefs);
+/* Parse/format portable key=value ibreader.conf text (zero external dependencies). */
+ikb_err_t ibr_reader_prefs_parse_conf(const char *text, size_t len,
+                                      ibr_reader_prefs_t *inout_prefs);
+size_t    ibr_reader_prefs_format_conf(const ibr_reader_prefs_t *prefs,
+                                       char *out_buf, size_t cap);
 void      ibr_core_cfg_default(ibr_core_cfg_t *out_cfg);
 
 ikb_err_t ibr_core_create(ibr_core_t **out_core, const ibr_core_cfg_t *cfg);
@@ -130,6 +145,7 @@ ikb_err_t ibr_core_reader_exit(ibr_core_t *core);
 
 ikb_err_t ibr_core_set_reader_prefs(ibr_core_t *core, const ibr_reader_prefs_t *prefs);
 void      ibr_core_get_reader_prefs(const ibr_core_t *core, ibr_reader_prefs_t *out_prefs);
+ikb_err_t ibr_core_save_prefs(ibr_core_t *core);
 ikb_err_t ibr_core_set_font_size(ibr_core_t *core, uint16_t size_px);
 uint16_t  ibr_core_get_font_size(const ibr_core_t *core);
 ikb_err_t ibr_core_set_image_mode(ibr_core_t *core, uint8_t image_mode);

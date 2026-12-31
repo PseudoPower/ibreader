@@ -579,8 +579,12 @@ static void shape_run_pass(rd_shape_state_t *st) {
             }
         }
 
-        uint8_t style_flags = rd_inline_style_at(view, st->first_span_idx, pos, st->base_flags);
-        const rd_face_t *face = rd_resolve_face(st->font, st->layout->cfg.base_size_px,
+        uint8_t style_flags = (view->span_count > 0u)
+                            ? rd_inline_style_at(view, st->first_span_idx, pos, st->base_flags)
+                            : st->base_flags;
+        const rd_face_t *face = (style_flags == st->base_flags && st->base_face != NULL)
+                              ? st->base_face
+                              : rd_resolve_face(st->font, st->layout->cfg.base_size_px,
                                                 style_flags, st->item->heading_level, st->base_face);
         if (face != NULL) {
             if (face->line_height > st->max_face_h) {

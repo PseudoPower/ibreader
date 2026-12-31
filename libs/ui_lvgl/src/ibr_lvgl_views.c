@@ -206,27 +206,31 @@ static void on_pref_preset_cb(lv_event_t *e) {
     uint8_t  group  = (uint8_t)(packed >> 8);
     uint8_t  val    = (uint8_t)(packed & 0xFFu);
 
-    ibr_reader_prefs_t p;
-    ibr_core_get_reader_prefs(sh->core, &p);
+    ibr_reader_prefs_t *p = &sh->scratch_prefs;
+    ibr_core_get_reader_prefs(sh->core, p);
     if (group == 1u) {
-        p.line_gap_preset = val;
+        p->line_gap_preset = val;
+        p->line_gap_px     = -1;
     } else if (group == 2u) {
-        p.para_gap_preset = val;
+        p->para_gap_preset = val;
+        p->para_gap_px     = -1;
     } else if (group == 3u) {
-        p.margin_preset = val;
+        p->margin_preset = val;
+        p->margin_h_px   = -1;
+        p->margin_v_px   = -1;
     } else if (group == 4u) {
-        if (val == 0u)      p.indent_enabled  = !p.indent_enabled;
-        else if (val == 1u) p.justify_enabled = !p.justify_enabled;
-        else if (val == 2u) p.image_mode      = (p.image_mode == (uint8_t)RD_IMAGE_HIDDEN)
-                                              ? (uint8_t)RD_IMAGE_ALL
-                                              : (uint8_t)RD_IMAGE_HIDDEN;
-        else if (val == 3u) p.antialias       = !p.antialias;
-        else if (val == 4u) p.show_footer     = !p.show_footer;
-        else if (val == 5u) p.prefetch_next   = !p.prefetch_next;
+        if (val == 0u)      p->indent_enabled  = !p->indent_enabled;
+        else if (val == 1u) p->justify_enabled = !p->justify_enabled;
+        else if (val == 2u) p->image_mode      = (p->image_mode == (uint8_t)RD_IMAGE_HIDDEN)
+                                               ? (uint8_t)RD_IMAGE_ALL
+                                               : (uint8_t)RD_IMAGE_HIDDEN;
+        else if (val == 3u) p->antialias       = !p->antialias;
+        else if (val == 4u) p->show_footer     = !p->show_footer;
+        else if (val == 5u) p->prefetch_next   = !p->prefetch_next;
     }
-    (void)ibr_core_set_reader_prefs(sh->core, &p);
+    (void)ibr_core_set_reader_prefs(sh->core, p);
     /* Recompute reader bottom reserve when toggling immersive vs footer */
-    uint16_t reserve = p.show_footer ? (uint16_t)ibr_lv_sy(sh, 44) : 0u;
+    uint16_t reserve = p->show_footer ? (uint16_t)ibr_lv_sy(sh, 44) : 0u;
     (void)ibr_core_set_reader_viewport(sh->core, sh->disp_w, sh->disp_h, reserve);
     sh->page_dirty = true;
     ibr_lv_request_sync(sh, false);
@@ -1136,29 +1140,29 @@ static void build_reader_settings_drawer(ibr_lvgl_shell_t *sh, lv_obj_t *chrome,
 
     lv_obj_t *sheet = create_bottom_sheet_card(sh, chrome, sheet_h);
     const rd_session_t *sess = ibr_core_reader_session(sh->core);
-    ibr_reader_prefs_t prefs;
-    ibr_core_get_reader_prefs(sh->core, &prefs);
+    ibr_reader_prefs_t *prefs = &sh->scratch_prefs;
+    ibr_core_get_reader_prefs(sh->core, prefs);
 
     int32_t y = sheet_pad;
     build_drawer_nav_row(sh, sheet, pi, sess, sheet_pad, inner_w, y, row_h);
     y += row_h + row_gap;
 
-    build_drawer_font_row(sh, sheet, &prefs, sheet_pad, label_w, ctrl_x, ctrl_w, y, row_h);
+    build_drawer_font_row(sh, sheet, prefs, sheet_pad, label_w, ctrl_x, ctrl_w, y, row_h);
     y += row_h + row_gap;
 
-    build_four_preset_row(sh, sheet, "行距", kSpacingLabels, prefs.line_gap_preset, 1u,
+    build_four_preset_row(sh, sheet, "行距", kSpacingLabels, prefs->line_gap_preset, 1u,
                           sheet_pad, label_w, ctrl_x, ctrl_w, y, row_h);
     y += row_h + row_gap;
 
-    build_four_preset_row(sh, sheet, "段距", kParaLabels, prefs.para_gap_preset, 2u,
+    build_four_preset_row(sh, sheet, "段距", kParaLabels, prefs->para_gap_preset, 2u,
                           sheet_pad, label_w, ctrl_x, ctrl_w, y, row_h);
     y += row_h + row_gap;
 
-    build_four_preset_row(sh, sheet, "边距", kMarginLabels, prefs.margin_preset, 3u,
+    build_four_preset_row(sh, sheet, "边距", kMarginLabels, prefs->margin_preset, 3u,
                           sheet_pad, label_w, ctrl_x, ctrl_w, y, row_h);
     y += row_h + row_gap;
 
-    build_drawer_toggle_rows(sh, sheet, &prefs, sheet_pad, inner_w, y, row_h, row_gap);
+    build_drawer_toggle_rows(sh, sheet, prefs, sheet_pad, inner_w, y, row_h, row_gap);
 }
 
 static void build_reader_actions_drawer(ibr_lvgl_shell_t *sh, lv_obj_t *chrome,
@@ -1267,12 +1271,13 @@ void ibr_lv_render_reader_view(ibr_lvgl_shell_t *sh, bool re_raster) {
     const ibr_view_desc_t  *view = ibr_core_current_view(sh->core);
     const ibr_reader_doc_t *rdoc = &view->reader;
 
-    ibr_reader_prefs_t prefs;
-    ibr_core_get_reader_prefs(sh->core, &prefs);
+    ibr_core_get_reader_prefs(sh->core, &sh->scratch_prefs);
+    bool show_footer  = sh->scratch_prefs.show_footer;
+    bool antialias    = sh->scratch_prefs.antialias;
     bool overlay_open = (sh->overlay != IBR_LV_OVERLAY_NONE);
 
     /* Ensure reader viewport matches fullscreen dimensions + footer reserve */
-    uint16_t reserve = prefs.show_footer ? (uint16_t)ibr_lv_sy(sh, 44) : 0u;
+    uint16_t reserve = show_footer ? (uint16_t)ibr_lv_sy(sh, 44) : 0u;
     (void)ibr_core_set_reader_viewport(sh->core, sh->disp_w, sh->disp_h, reserve);
 
     if (re_raster || sh->page_dirty || sh->page_w != sh->disp_w || sh->page_h != sh->disp_h) {
@@ -1281,7 +1286,7 @@ void ibr_lv_render_reader_view(ibr_lvgl_shell_t *sh, bool re_raster) {
         if (ibr_core_render_reader_page(sh->core, overlay_open, &fb,
                                         &sh->scratch_pinfo, &wave) == IKB_OK
             && fb != NULL) {
-            bool want_gray = sh->scratch_pinfo.has_images || prefs.antialias;
+            bool want_gray = sh->scratch_pinfo.has_images || antialias;
             const lv_image_dsc_t *dsc = NULL;
             bool has_mid = false;
             if (ibr_lv_upload_page_fb(sh, fb, want_gray, &dsc, &has_mid) && dsc != NULL) {
@@ -1295,7 +1300,7 @@ void ibr_lv_render_reader_view(ibr_lvgl_shell_t *sh, bool re_raster) {
                 ibr_lvgl_content_role_t role = IBR_LVGL_ROLE_UI_MONO;
                 if (sh->scratch_pinfo.has_images && has_mid) {
                     role = IBR_LVGL_ROLE_ILLUSTRATION;
-                } else if (prefs.antialias && has_mid) {
+                } else if (antialias && has_mid) {
                     role = IBR_LVGL_ROLE_UI_AA;
                 } else if (wave == IBR_WAVE_FAST_MONO) {
                     role = IBR_LVGL_ROLE_FAST_MONO;
@@ -1353,7 +1358,7 @@ void ibr_lv_render_reader_view(ibr_lvgl_shell_t *sh, bool re_raster) {
     }
 
     if (sh->overlay == IBR_LV_OVERLAY_NONE) {
-        if (prefs.show_footer) {
+        if (show_footer) {
             build_reader_footer(sh, sh->reader_chrome, &sh->scratch_pinfo, fn_count);
         }
         ibr_core_schedule_prerender(sh->core);

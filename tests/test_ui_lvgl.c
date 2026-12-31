@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <lvgl.h>
 
@@ -290,7 +291,101 @@ static void on_prefs(void *ctx, const ibr_reader_prefs_t *p) {
     s_prefs_saved++;
 }
 
+static void test_prefs_conf_persistence(void) {
+    char tmp_dir[] = "/tmp/ibr_conf_test_XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+
+    char conf_path[256];
+    snprintf(conf_path, sizeof(conf_path), "%s/ibreader.conf", tmp_dir);
+
+    /* 1) Parser handles UTF-8 BOM, comments, CRLF, unknown keys, clamping */
+    ibr_reader_prefs_t p;
+    ibr_reader_prefs_default(&p);
+    const char raw[] =
+        "\xEF\xBB\xBF"
+        "# sample config\r\n"
+        "  font_file = KaiTi.ttf  \r\n"
+        "font_size_px=44\r\n"
+        "line_gap_preset=2\r\n"
+        "para_gap_preset=0\r\n"
+        "margin_preset=3\r\n"
+        "indent=false\r\n"
+        "justify=0\r\n"
+        "image_mode=2\r\n"
+        "antialias=true\r\n"
+        "aa_strength=2\r\n"
+        "show_footer=1\r\n"
+        "prefetch_next=no\r\n"
+        "line_gap_px=14\r\n"
+        "para_gap_px=28\r\n"
+        "margin_h_px=30\r\n"
+        "margin_v_px=18\r\n"
+        "cjk_latin_gap_px=999\r\n"
+        "future_unknown_key=42\r\n";
+    assert(ibr_reader_prefs_parse_conf(raw, sizeof(raw) - 1u, &p) == IKB_OK);
+    assert(strcmp(p.font_file, "KaiTi.ttf") == 0);
+    assert(p.font_size_px == 44u);
+    assert(p.line_gap_preset == 2u && p.para_gap_preset == 0u && p.margin_preset == 3u);
+    assert(!p.indent_enabled && !p.justify_enabled && p.image_mode == 2u);
+    assert(p.antialias && p.aa_strength == 2u && p.show_footer && !p.prefetch_next);
+    assert(p.line_gap_px == 14 && p.para_gap_px == 28 && p.margin_h_px == 30 && p.margin_v_px == 18);
+    assert(p.cjk_latin_gap_px == 64); /* clamped */
+
+    /* 2) Round-trip through ibr_core_create + atomic_write + second ibr_core_create */
+    ibr_pal_posix_t *posix = NULL;
+    ibr_pal_posix_cfg_t pcfg;
+    ibr_pal_posix_cfg_default(&pcfg, IBR_PROFILE_S31);
+    ibr_pal_t pal;
+    assert(ibr_pal_posix_init(&posix, &pcfg, &pal) == IKB_OK);
+
+    ibr_core_cfg_t ccfg;
+    ibr_core_cfg_default(&ccfg);
+    ccfg.pal         = &pal;
+    ccfg.config_path = conf_path;
+    ccfg.initial_prefs.font_size_px = 40u;
+
+    /* First create seeds default ibreader.conf on disk */
+    ibr_core_t *c1 = NULL;
+    assert(ibr_core_create(&c1, &ccfg) == IKB_OK);
+    ibr_reader_prefs_t got1;
+    ibr_core_get_reader_prefs(c1, &got1);
+    assert(got1.font_size_px == 40u && got1.aa_strength == 1u && got1.cjk_latin_gap_px == 0);
+
+    got1.font_size_px     = 48u;
+    got1.antialias        = true;
+    got1.aa_strength      = 2u;
+    got1.line_gap_preset  = 0u;
+    got1.para_gap_px      = 24;
+    got1.margin_h_px      = 20;
+    got1.cjk_latin_gap_px = 4;
+    snprintf(got1.font_file, sizeof(got1.font_file), "%s", "@rom.ttf");
+    assert(ibr_core_set_reader_prefs(c1, &got1) == IKB_OK);
+    ibr_core_destroy(c1);
+
+    /* Second create with different initial_prefs must load the saved ibreader.conf */
+    ccfg.initial_prefs.font_size_px = 28u;
+    ibr_core_t *c2 = NULL;
+    assert(ibr_core_create(&c2, &ccfg) == IKB_OK);
+    ibr_reader_prefs_t got2;
+    ibr_core_get_reader_prefs(c2, &got2);
+    assert(got2.font_size_px == 48u);
+    assert(got2.antialias && got2.aa_strength == 2u);
+    assert(got2.line_gap_preset == 0u && got2.para_gap_px == 24 && got2.margin_h_px == 20);
+    assert(got2.margin_v_px == -1 && got2.cjk_latin_gap_px == 4);
+    assert(strcmp(got2.font_file, "@rom.ttf") == 0);
+    ibr_core_destroy(c2);
+
+    ibr_pal_mem_stats_t ms;
+    ibr_pal_posix_mem_stats(posix, &ms);
+    assert(ms.fast_live_bytes == 0u && ms.large_live_bytes == 0u);
+    ibr_pal_posix_destroy(posix);
+
+    (void)remove(conf_path);
+    (void)rmdir(tmp_dir);
+}
+
 int main(void) {
+    test_prefs_conf_persistence();
     lv_init();
     lv_display_t *disp = lv_display_create(684, 1216);
     assert(disp != NULL);

@@ -2,12 +2,15 @@
 
 #include <limits.h>
 #include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ikb/ikb_codec.h"
 
 #define IBR_CORE_PRERENDER_SLOTS       3u
 #define IBR_CORE_PRERENDER_MIN_HEADROOM (256u * 1024u)
+#define IBR_CORE_MAX_CONF_BYTES         4096u
 
 typedef struct {
     bool            allocated;
@@ -33,6 +36,7 @@ struct ibr_core_s {
     ibr_display_caps_t      caps;
     char                   *books_dir_copy;
     char                   *cache_dir_copy;
+    char                   *config_path_copy;
 
     ibr_core_mounted_prov_t providers[IBR_CORE_MAX_PROVIDERS];
     uint32_t                provider_count;
@@ -221,58 +225,74 @@ static void core_build_layout_cfg(const ibr_core_t *c, rd_layout_cfg_t *out) {
     out->indent_em    = c->prefs.indent_enabled ? 2u : 0u;
     out->justify      = c->prefs.justify_enabled;
 
-    /* Line spacing preset: 1 ("标准") stays -1 to match rd_layout_cfg_default */
-    switch (c->prefs.line_gap_preset) {
-        case 0u:
-            out->line_gap = (int16_t)((c->prefs.font_size_px * 18u) / 100u);
-            break;
-        case 2u:
-            out->line_gap = (int16_t)((c->prefs.font_size_px * 55u) / 100u);
-            break;
-        case 3u:
-            out->line_gap = (int16_t)((c->prefs.font_size_px * 80u) / 100u);
-            break;
-        default:
-            out->line_gap = -1;
-            break;
+    /* Line spacing preset (balanced for E-Ink: ~0% / 12% / 25% / 40% of line height)
+     * or explicit pixel override from ibreader.conf. */
+    if (c->prefs.line_gap_px >= 0) {
+        out->line_gap = c->prefs.line_gap_px;
+    } else {
+        switch (c->prefs.line_gap_preset) {
+            case 0u:
+                out->line_gap = 0;
+                break;
+            case 2u:
+                out->line_gap = (int16_t)((c->prefs.font_size_px * 33u + 50u) / 100u);
+                break;
+            case 3u:
+                out->line_gap = (int16_t)((c->prefs.font_size_px * 54u + 50u) / 100u);
+                break;
+            default:
+                out->line_gap = (int16_t)((c->prefs.font_size_px * 15u + 50u) / 100u);
+                break;
+        }
     }
 
-    /* Paragraph gap preset: 1 ("标准") stays -1 to match rd_layout_cfg_default */
-    switch (c->prefs.para_gap_preset) {
-        case 0u:
-            out->para_gap = 0;
-            break;
-        case 2u:
-            out->para_gap = (int16_t)((c->prefs.font_size_px * 110u) / 100u);
-            break;
-        case 3u:
-            out->para_gap = (int16_t)((c->prefs.font_size_px * 170u) / 100u);
-            break;
-        default:
-            out->para_gap = -1;
-            break;
+    /* Paragraph gap preset (extra gap on top of line_gap: ~0 / 20 / 36 / 56 px at 48 px)
+     * or explicit pixel override from ibreader.conf. */
+    if (c->prefs.para_gap_px >= 0) {
+        out->para_gap = c->prefs.para_gap_px;
+    } else {
+        switch (c->prefs.para_gap_preset) {
+            case 0u:
+                out->para_gap = 0;
+                break;
+            case 2u:
+                out->para_gap = (int16_t)((c->prefs.font_size_px * 75u + 50u) / 100u);
+                break;
+            case 3u:
+                out->para_gap = (int16_t)((c->prefs.font_size_px * 117u + 50u) / 100u);
+                break;
+            default:
+                out->para_gap = (int16_t)((c->prefs.font_size_px * 42u + 50u) / 100u);
+                break;
+        }
     }
 
-    /* Margin preset: 1 ("标准") matches legacy ibr_shell / rd_layout_cfg_default */
-    uint16_t mx = 36u;
-    uint16_t my = 40u;
+    /* Margin preset (470+: 16/24/40/56 H, 16/20/32/44 V) or explicit pixel override. */
+    uint16_t mx = 24u;
+    uint16_t my = 20u;
     switch (c->prefs.margin_preset) {
         case 0u:
-            mx = (vw < 480u) ? 10u : 18u;
-            my = (vh < 800u) ? 14u : 22u;
+            mx = (vw < 480u) ? 10u : 16u;
+            my = (vh < 800u) ? 12u : 16u;
             break;
         case 2u:
-            mx = (vw < 480u) ? 28u : 52u;
-            my = (vh < 800u) ? 36u : 56u;
+            mx = (vw < 480u) ? 26u : 40u;
+            my = (vh < 800u) ? 24u : 32u;
             break;
         case 3u:
-            mx = (vw < 480u) ? 38u : 70u;
-            my = (vh < 800u) ? 48u : 74u;
+            mx = (vw < 480u) ? 36u : 56u;
+            my = (vh < 800u) ? 32u : 44u;
             break;
         default:
-            mx = (vw < 480u) ? 18u : 36u;
-            my = 40u;
+            mx = (vw < 480u) ? 16u : 24u;
+            my = (vh < 800u) ? 16u : 20u;
             break;
+    }
+    if (c->prefs.margin_h_px >= 0) {
+        mx = (uint16_t)c->prefs.margin_h_px;
+    }
+    if (c->prefs.margin_v_px >= 0) {
+        my = (uint16_t)c->prefs.margin_v_px;
     }
     out->margin_left   = mx;
     out->margin_right  = mx;
@@ -281,6 +301,7 @@ static void core_build_layout_cfg(const ibr_core_t *c, rd_layout_cfg_t *out) {
     if (out->margin_bottom < c->reader_bottom_reserve) {
         out->margin_bottom = c->reader_bottom_reserve;
     }
+    out->cjk_latin_gap = c->prefs.cjk_latin_gap_px;
 }
 
 /* -------------------------------------------------------------------------
@@ -911,16 +932,268 @@ void ibr_reader_prefs_default(ibr_reader_prefs_t *out_prefs) {
         return;
     }
     memset(out_prefs, 0, sizeof(*out_prefs));
-    out_prefs->font_size_px    = 28u;
-    out_prefs->line_gap_preset = 1u;
-    out_prefs->para_gap_preset = 1u;
-    out_prefs->margin_preset   = 1u;
-    out_prefs->indent_enabled  = true;
-    out_prefs->justify_enabled = true;
-    out_prefs->image_mode      = (uint8_t)RD_IMAGE_ALL;
-    out_prefs->antialias       = false;
-    out_prefs->show_footer     = false;
-    out_prefs->prefetch_next   = true;
+    out_prefs->font_size_px     = 28u;
+    out_prefs->line_gap_preset  = 1u;
+    out_prefs->para_gap_preset  = 1u;
+    out_prefs->margin_preset    = 1u;
+    out_prefs->indent_enabled   = true;
+    out_prefs->justify_enabled  = true;
+    out_prefs->image_mode       = (uint8_t)RD_IMAGE_ALL;
+    out_prefs->antialias        = false;
+    out_prefs->aa_strength      = 1u;
+    out_prefs->show_footer      = false;
+    out_prefs->prefetch_next    = true;
+    out_prefs->line_gap_px      = -1;
+    out_prefs->para_gap_px      = -1;
+    out_prefs->margin_h_px      = -1;
+    out_prefs->margin_v_px      = -1;
+    out_prefs->cjk_latin_gap_px = 0;
+    out_prefs->font_file[0]     = '\0';
+}
+
+static void core_sanitize_prefs(ibr_reader_prefs_t *p);
+
+static bool conf_is_ws(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\r';
+}
+
+static bool conf_key_eq(const char *k, size_t klen, const char *lit) {
+    size_t llen = strlen(lit);
+    return klen == llen && memcmp(k, lit, llen) == 0;
+}
+
+static bool conf_parse_i32(const char *v, size_t vlen, int32_t *out) {
+    if (v == NULL || vlen == 0u || out == NULL) {
+        return false;
+    }
+    size_t i = 0u;
+    bool neg = false;
+    if (v[i] == '-') {
+        neg = true;
+        i++;
+    } else if (v[i] == '+') {
+        i++;
+    }
+    if (i >= vlen) {
+        return false;
+    }
+    int64_t acc = 0;
+    for (; i < vlen; i++) {
+        if (v[i] < '0' || v[i] > '9') {
+            return false;
+        }
+        acc = acc * 10 + (int64_t)(v[i] - '0');
+        if (acc > 1000000) {
+            return false;
+        }
+    }
+    *out = (int32_t)(neg ? -acc : acc);
+    return true;
+}
+
+static bool conf_parse_bool(const char *v, size_t vlen, bool *out) {
+    if (v == NULL || vlen == 0u || out == NULL) {
+        return false;
+    }
+    if (conf_key_eq(v, vlen, "1") || conf_key_eq(v, vlen, "true")
+        || conf_key_eq(v, vlen, "yes") || conf_key_eq(v, vlen, "on")) {
+        *out = true;
+        return true;
+    }
+    if (conf_key_eq(v, vlen, "0") || conf_key_eq(v, vlen, "false")
+        || conf_key_eq(v, vlen, "no") || conf_key_eq(v, vlen, "off")) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+ikb_err_t ibr_reader_prefs_parse_conf(const char *text, size_t len,
+                                      ibr_reader_prefs_t *inout_prefs) {
+    if (inout_prefs == NULL || (text == NULL && len > 0u)) {
+        return IKB_ERR_INVALID_ARG;
+    }
+    size_t pos = 0u;
+    /* Skip optional UTF-8 BOM */
+    if (len >= 3u
+        && (uint8_t)text[0] == 0xEFu
+        && (uint8_t)text[1] == 0xBBu
+        && (uint8_t)text[2] == 0xBFu) {
+        pos = 3u;
+    }
+
+    while (pos < len) {
+        size_t line_start = pos;
+        while (pos < len && text[pos] != '\n') {
+            pos++;
+        }
+        size_t line_end = pos;
+        if (pos < len && text[pos] == '\n') {
+            pos++;
+        }
+
+        while (line_start < line_end && conf_is_ws(text[line_start])) {
+            line_start++;
+        }
+        while (line_end > line_start && conf_is_ws(text[line_end - 1u])) {
+            line_end--;
+        }
+        if (line_start >= line_end || text[line_start] == '#' || text[line_start] == ';') {
+            continue;
+        }
+
+        size_t eq = line_start;
+        while (eq < line_end && text[eq] != '=') {
+            eq++;
+        }
+        if (eq >= line_end) {
+            continue;
+        }
+
+        size_t kstart = line_start;
+        size_t kend   = eq;
+        while (kend > kstart && conf_is_ws(text[kend - 1u])) {
+            kend--;
+        }
+        size_t vstart = eq + 1u;
+        size_t vend   = line_end;
+        while (vstart < vend && conf_is_ws(text[vstart])) {
+            vstart++;
+        }
+        while (vend > vstart && conf_is_ws(text[vend - 1u])) {
+            vend--;
+        }
+
+        const char *k = text + kstart;
+        size_t klen   = kend - kstart;
+        const char *v = text + vstart;
+        size_t vlen   = vend - vstart;
+
+        int32_t iv = 0;
+        bool bv    = false;
+
+        if (conf_key_eq(k, klen, "font_size_px")) {
+            if (conf_parse_i32(v, vlen, &iv) && iv >= (int32_t)IBR_CORE_MIN_FONT_PX
+                && iv <= (int32_t)IBR_CORE_MAX_FONT_PX) {
+                inout_prefs->font_size_px = (uint16_t)iv;
+            }
+        } else if (conf_key_eq(k, klen, "line_gap_preset")) {
+            if (conf_parse_i32(v, vlen, &iv) && iv >= 0 && iv <= 3) {
+                inout_prefs->line_gap_preset = (uint8_t)iv;
+            }
+        } else if (conf_key_eq(k, klen, "para_gap_preset")) {
+            if (conf_parse_i32(v, vlen, &iv) && iv >= 0 && iv <= 3) {
+                inout_prefs->para_gap_preset = (uint8_t)iv;
+            }
+        } else if (conf_key_eq(k, klen, "margin_preset")) {
+            if (conf_parse_i32(v, vlen, &iv) && iv >= 0 && iv <= 3) {
+                inout_prefs->margin_preset = (uint8_t)iv;
+            }
+        } else if (conf_key_eq(k, klen, "indent")) {
+            if (conf_parse_bool(v, vlen, &bv)) inout_prefs->indent_enabled = bv;
+        } else if (conf_key_eq(k, klen, "justify")) {
+            if (conf_parse_bool(v, vlen, &bv)) inout_prefs->justify_enabled = bv;
+        } else if (conf_key_eq(k, klen, "image_mode")) {
+            if (conf_parse_i32(v, vlen, &iv) && iv >= 0 && iv <= (int32_t)RD_IMAGE_HIDDEN) {
+                inout_prefs->image_mode = (uint8_t)iv;
+            }
+        } else if (conf_key_eq(k, klen, "antialias")) {
+            if (conf_parse_bool(v, vlen, &bv)) inout_prefs->antialias = bv;
+        } else if (conf_key_eq(k, klen, "aa_strength")) {
+            if (conf_parse_i32(v, vlen, &iv) && iv >= 0 && iv <= 2) {
+                inout_prefs->aa_strength = (uint8_t)iv;
+            }
+        } else if (conf_key_eq(k, klen, "show_footer")) {
+            if (conf_parse_bool(v, vlen, &bv)) inout_prefs->show_footer = bv;
+        } else if (conf_key_eq(k, klen, "prefetch_next")) {
+            if (conf_parse_bool(v, vlen, &bv)) inout_prefs->prefetch_next = bv;
+        } else if (conf_key_eq(k, klen, "line_gap_px")) {
+            if (conf_parse_i32(v, vlen, &iv)) {
+                inout_prefs->line_gap_px = (int16_t)((iv < -1) ? -1 : ((iv > 200) ? 200 : iv));
+            }
+        } else if (conf_key_eq(k, klen, "para_gap_px")) {
+            if (conf_parse_i32(v, vlen, &iv)) {
+                inout_prefs->para_gap_px = (int16_t)((iv < -1) ? -1 : ((iv > 200) ? 200 : iv));
+            }
+        } else if (conf_key_eq(k, klen, "margin_h_px")) {
+            if (conf_parse_i32(v, vlen, &iv)) {
+                inout_prefs->margin_h_px = (int16_t)((iv < -1) ? -1 : ((iv > 200) ? 200 : iv));
+            }
+        } else if (conf_key_eq(k, klen, "margin_v_px")) {
+            if (conf_parse_i32(v, vlen, &iv)) {
+                inout_prefs->margin_v_px = (int16_t)((iv < -1) ? -1 : ((iv > 200) ? 200 : iv));
+            }
+        } else if (conf_key_eq(k, klen, "cjk_latin_gap_px")) {
+            if (conf_parse_i32(v, vlen, &iv)) {
+                inout_prefs->cjk_latin_gap_px = (int16_t)((iv < -1) ? -1 : ((iv > 64) ? 64 : iv));
+            }
+        } else if (conf_key_eq(k, klen, "font_file")) {
+            size_t out_i = 0u;
+            for (size_t i = 0u; i < vlen && out_i + 1u < IBR_CORE_MAX_FONT_FILE_LEN; i++) {
+                uint8_t ch = (uint8_t)v[i];
+                if (ch >= 0x20u && ch != 0x7Fu) {
+                    inout_prefs->font_file[out_i++] = (char)ch;
+                }
+            }
+            inout_prefs->font_file[out_i] = '\0';
+        }
+    }
+
+    core_sanitize_prefs(inout_prefs);
+    return IKB_OK;
+}
+
+size_t ibr_reader_prefs_format_conf(const ibr_reader_prefs_t *prefs,
+                                    char *out_buf, size_t cap) {
+    if (prefs == NULL || out_buf == NULL || cap == 0u) {
+        return 0u;
+    }
+    ibr_reader_prefs_t p = *prefs;
+    core_sanitize_prefs(&p);
+
+    int n = snprintf(
+        out_buf, cap,
+        "# ibreader portable reading preferences\n"
+        "font_file=%s\n"
+        "font_size_px=%u\n"
+        "line_gap_preset=%u\n"
+        "para_gap_preset=%u\n"
+        "margin_preset=%u\n"
+        "indent=%u\n"
+        "justify=%u\n"
+        "image_mode=%u\n"
+        "antialias=%u\n"
+        "aa_strength=%u\n"
+        "show_footer=%u\n"
+        "prefetch_next=%u\n"
+        "# Optional exact pixel overrides (-1 = follow preset above)\n"
+        "line_gap_px=%d\n"
+        "para_gap_px=%d\n"
+        "margin_h_px=%d\n"
+        "margin_v_px=%d\n"
+        "cjk_latin_gap_px=%d\n",
+        p.font_file,
+        (unsigned)p.font_size_px,
+        (unsigned)p.line_gap_preset,
+        (unsigned)p.para_gap_preset,
+        (unsigned)p.margin_preset,
+        p.indent_enabled ? 1u : 0u,
+        p.justify_enabled ? 1u : 0u,
+        (unsigned)p.image_mode,
+        p.antialias ? 1u : 0u,
+        (unsigned)p.aa_strength,
+        p.show_footer ? 1u : 0u,
+        p.prefetch_next ? 1u : 0u,
+        (int)p.line_gap_px,
+        (int)p.para_gap_px,
+        (int)p.margin_h_px,
+        (int)p.margin_v_px,
+        (int)p.cjk_latin_gap_px);
+    if (n < 0) {
+        out_buf[0] = '\0';
+        return 0u;
+    }
+    return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
 }
 
 void ibr_core_cfg_default(ibr_core_cfg_t *out_cfg) {
@@ -974,6 +1247,69 @@ static void core_sanitize_prefs(ibr_reader_prefs_t *p) {
     if (p->image_mode > (uint8_t)RD_IMAGE_HIDDEN) {
         p->image_mode = (uint8_t)RD_IMAGE_ALL;
     }
+    if (p->aa_strength > 2u) p->aa_strength = 1u;
+    if (p->line_gap_px < -1) p->line_gap_px = -1;
+    else if (p->line_gap_px > 200) p->line_gap_px = 200;
+    if (p->para_gap_px < -1) p->para_gap_px = -1;
+    else if (p->para_gap_px > 200) p->para_gap_px = 200;
+    if (p->margin_h_px < -1) p->margin_h_px = -1;
+    else if (p->margin_h_px > 200) p->margin_h_px = 200;
+    if (p->margin_v_px < -1) p->margin_v_px = -1;
+    else if (p->margin_v_px > 200) p->margin_v_px = 200;
+    if (p->cjk_latin_gap_px < -1) p->cjk_latin_gap_px = -1;
+    else if (p->cjk_latin_gap_px > 64) p->cjk_latin_gap_px = 64;
+    p->font_file[IBR_CORE_MAX_FONT_FILE_LEN - 1u] = '\0';
+}
+
+static ikb_err_t core_save_prefs_file(ibr_core_t *c) {
+    if (c == NULL || c->config_path_copy == NULL || c->config_path_copy[0] == '\0'
+        || c->pal.fs.atomic_write == NULL) {
+        return IKB_OK;
+    }
+    char *buf = (char *)core_fast_alloc(&c->pal, 1024u);
+    if (buf == NULL) {
+        return IKB_ERR_NOMEM;
+    }
+    size_t len = ibr_reader_prefs_format_conf(&c->prefs, buf, 1024u);
+    ikb_err_t err = (len > 0u)
+                  ? c->pal.fs.atomic_write(c->pal.fs.ctx, c->config_path_copy, buf, len)
+                  : IKB_ERR_INVALID_ARG;
+    core_fast_free(&c->pal, buf);
+    return err;
+}
+
+static void core_load_prefs_file(ibr_core_t *c) {
+    if (c == NULL || c->config_path_copy == NULL || c->config_path_copy[0] == '\0'
+        || c->pal.fs.open_read == NULL || c->pal.fs.close_io == NULL) {
+        return;
+    }
+    ikb_io_t io;
+    memset(&io, 0, sizeof(io));
+    ikb_err_t err = c->pal.fs.open_read(c->pal.fs.ctx, c->config_path_copy, &io);
+    if (err == IKB_ERR_NOT_FOUND) {
+        /* First boot on mounted storage: seed a human-editable ibreader.conf. */
+        (void)core_save_prefs_file(c);
+        return;
+    }
+    if (err != IKB_OK) {
+        return;
+    }
+    uint64_t fsize = 0ull;
+    if (io.get_size != NULL && io.read_at != NULL
+        && io.get_size(io.ctx, &fsize) == IKB_OK && fsize > 0ull) {
+        size_t want = (fsize > (uint64_t)IBR_CORE_MAX_CONF_BYTES)
+                    ? (size_t)IBR_CORE_MAX_CONF_BYTES
+                    : (size_t)fsize;
+        char *buf = (char *)core_fast_alloc(&c->pal, want + 1u);
+        if (buf != NULL) {
+            if (io.read_at(io.ctx, 0ull, buf, want) == IKB_OK) {
+                buf[want] = '\0';
+                (void)ibr_reader_prefs_parse_conf(buf, want, &c->prefs);
+            }
+            core_fast_free(&c->pal, buf);
+        }
+    }
+    c->pal.fs.close_io(c->pal.fs.ctx, &io);
 }
 
 ikb_err_t ibr_core_create(ibr_core_t **out_core, const ibr_core_cfg_t *cfg) {
@@ -1028,6 +1364,16 @@ ikb_err_t ibr_core_create(ibr_core_t **out_core, const ibr_core_cfg_t *cfg) {
             return IKB_ERR_NOMEM;
         }
     }
+    if (cfg->config_path != NULL && cfg->config_path[0] != '\0') {
+        c->config_path_copy = core_dup_str(pal, cfg->config_path);
+        if (c->config_path_copy == NULL) {
+            core_fast_free(pal, c->cache_dir_copy);
+            core_fast_free(pal, c->books_dir_copy);
+            core_large_free(pal, c->work_fb.pixels);
+            core_fast_free(pal, c);
+            return IKB_ERR_NOMEM;
+        }
+    }
 
     if (cfg->initial_prefs.font_size_px == 0u) {
         ibr_reader_prefs_default(&c->prefs);
@@ -1035,6 +1381,7 @@ ikb_err_t ibr_core_create(ibr_core_t **out_core, const ibr_core_cfg_t *cfg) {
         c->prefs = cfg->initial_prefs;
         core_sanitize_prefs(&c->prefs);
     }
+    core_load_prefs_file(c);
     c->on_prefs_changed      = cfg->on_prefs_changed;
     c->prefs_ctx             = cfg->prefs_ctx;
     c->full_refresh_interval = cfg->full_refresh_interval;
@@ -1095,6 +1442,7 @@ void ibr_core_destroy(ibr_core_t *c) {
     core_large_free(&pal, c->work_fb.pixels);
     core_fast_free(&pal, c->books_dir_copy);
     core_fast_free(&pal, c->cache_dir_copy);
+    core_fast_free(&pal, c->config_path_copy);
     core_fast_free(&pal, c);
 }
 
@@ -1624,7 +1972,7 @@ static ikb_err_t core_apply_layout_if_reading(ibr_core_t *c) {
     if (!c->in_reader || !c->session.active) {
         return IKB_OK;
     }
-    core_quiesce_prerender(c);
+    core_cancel_prerender(c);
     core_build_layout_cfg(c, &c->scratch_lcfg);
     ikb_err_t err = rd_session_set_layout_cfg(&c->session, &c->scratch_lcfg);
     if (err != IKB_OK) {
@@ -1643,17 +1991,35 @@ ikb_err_t ibr_core_set_reader_prefs(ibr_core_t *c, const ibr_reader_prefs_t *pre
     ibr_reader_prefs_t next = *prefs;
     core_sanitize_prefs(&next);
 
+    bool font_file_changed = (strcmp(next.font_file, c->prefs.font_file) != 0);
     bool layout_changed = (next.font_size_px != c->prefs.font_size_px)
                        || (next.line_gap_preset != c->prefs.line_gap_preset)
                        || (next.para_gap_preset != c->prefs.para_gap_preset)
                        || (next.margin_preset != c->prefs.margin_preset)
                        || (next.indent_enabled != c->prefs.indent_enabled)
                        || (next.justify_enabled != c->prefs.justify_enabled)
-                       || (next.image_mode != c->prefs.image_mode);
+                       || (next.image_mode != c->prefs.image_mode)
+                       || (next.line_gap_px != c->prefs.line_gap_px)
+                       || (next.para_gap_px != c->prefs.para_gap_px)
+                       || (next.margin_h_px != c->prefs.margin_h_px)
+                       || (next.margin_v_px != c->prefs.margin_v_px)
+                       || (next.cjk_latin_gap_px != c->prefs.cjk_latin_gap_px)
+                       || font_file_changed;
     bool render_changed = (next.antialias != c->prefs.antialias)
+                       || (next.aa_strength != c->prefs.aa_strength)
                        || (next.show_footer != c->prefs.show_footer);
+    bool any_changed = layout_changed || render_changed
+                    || (next.prefetch_next != c->prefs.prefetch_next);
 
     c->prefs = next;
+    if (any_changed) {
+        (void)core_save_prefs_file(c);
+    }
+    if (layout_changed || render_changed) {
+        /* Quiesce any active background prerender worker before notifying the
+         * host so PAL font adapters can safely release obsolete font caches. */
+        core_cancel_prerender(c);
+    }
     if (c->on_prefs_changed != NULL) {
         c->on_prefs_changed(c->prefs_ctx, &c->prefs);
     }
@@ -1662,12 +2028,18 @@ ikb_err_t ibr_core_set_reader_prefs(ibr_core_t *c, const ibr_reader_prefs_t *pre
         return core_apply_layout_if_reading(c);
     }
     if (render_changed) {
-        core_quiesce_prerender(c);
         c->layout_epoch++;
         core_invalidate_prerender(c);
         c->needs_redraw = true;
     }
     return IKB_OK;
+}
+
+ikb_err_t ibr_core_save_prefs(ibr_core_t *c) {
+    if (c == NULL) {
+        return IKB_ERR_INVALID_ARG;
+    }
+    return core_save_prefs_file(c);
 }
 
 void ibr_core_get_reader_prefs(const ibr_core_t *c, ibr_reader_prefs_t *out_prefs) {

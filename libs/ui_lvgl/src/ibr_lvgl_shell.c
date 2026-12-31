@@ -106,9 +106,8 @@ ikb_err_t ibr_lvgl_shell_create(ibr_lvgl_shell_t **out_shell, const ibr_lvgl_cfg
 
     /* Pre-configure reader viewport before the first book opens so rd_session_open()
      * lays out the chapter once with the exact fullscreen + footer reserve geometry. */
-    ibr_reader_prefs_t init_prefs;
-    ibr_core_get_reader_prefs(sh->core, &init_prefs);
-    uint16_t init_reserve = init_prefs.show_footer ? (uint16_t)ibr_lv_sy(sh, 44) : 0u;
+    ibr_core_get_reader_prefs(sh->core, &sh->scratch_prefs);
+    uint16_t init_reserve = sh->scratch_prefs.show_footer ? (uint16_t)ibr_lv_sy(sh, 44) : 0u;
     (void)ibr_core_set_reader_viewport(sh->core, sh->disp_w, sh->disp_h, init_reserve);
 
     *out_shell = sh;

@@ -72,6 +72,7 @@ struct ibr_lvgl_shell_s {
     /* Off-stack scratch structs & string buffers (< 512 B stack budget!) */
     ibr_list_item_t    scratch_item;
     rd_page_info_t     scratch_pinfo;
+    ibr_reader_prefs_t scratch_prefs;
     rd_page_footnote_t scratch_notes[IBR_LVGL_MAX_NOTES];
     int32_t            scratch_tb_w[IBR_LVGL_MAX_TB_BTNS];
     char               fmt_a[160];
