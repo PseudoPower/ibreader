@@ -736,13 +736,35 @@ static void build_modal_card(ibr_lvgl_shell_t *sh, lv_obj_t *root,
                              int32_t avail_h, uint8_t bcnt) {
     int32_t btn_h    = ibr_lv_sy(sh, 54);
     int32_t gap      = ibr_lv_sy(sh, 14);
-    int32_t card_y   = top_y + ibr_lv_sy(sh, 24);
-    int32_t card_pad = ibr_lv_sx(sh, 22);
-    int32_t stack_h  = (bcnt > 0u) ? ((int32_t)bcnt * btn_h + ((int32_t)bcnt - 1) * gap) : 0;
-    int32_t card_h   = avail_h - stack_h - ibr_lv_sy(sh, 92);
-    int32_t max_ch   = ibr_lv_sy(sh, 420);
-    if (card_h > max_ch) card_h = max_ch;
-    if (card_h < ibr_lv_sy(sh, 180)) card_h = ibr_lv_sy(sh, 180);
+    int32_t card_pad = ibr_lv_sx(sh, 24);
+    int32_t inner_w  = iw - 2 * card_pad;
+    int32_t content_h = 0;
+
+    if (mv->title != NULL && mv->title[0] != '\0') {
+        content_h += (int32_t)ibr_lv_font_emphasis(sh)->line_height + ibr_lv_sy(sh, 16);
+    }
+    if (mv->body != NULL && mv->body[0] != '\0') {
+        lv_point_t bsz;
+        lv_text_get_size(&bsz, mv->body, ibr_lv_font_body(sh),
+                         0, ibr_lv_sy(sh, 8), inner_w, LV_TEXT_FLAG_NONE);
+        content_h += bsz.y + ibr_lv_sy(sh, 12);
+    }
+    if (mv->progress_permille >= 0) {
+        content_h += ibr_lv_sy(sh, 44);
+    }
+
+    int32_t stack_h = (bcnt > 0u) ? ((int32_t)bcnt * btn_h + ((int32_t)bcnt - 1) * gap) : 0;
+    int32_t max_ch  = avail_h - stack_h - ibr_lv_sy(sh, 92);
+    int32_t card_h  = content_h + 2 * card_pad + ibr_lv_sy(sh, 20);
+    int32_t min_ch  = ibr_lv_sy(sh, 180);
+    if (card_h < min_ch) card_h = min_ch;
+    if (card_h > max_ch && max_ch >= min_ch) card_h = max_ch;
+
+    int32_t total_h = card_h + ((bcnt > 0u) ? (ibr_lv_sy(sh, 28) + stack_h) : 0);
+    int32_t card_y  = top_y + (avail_h - total_h) / 3;
+    if (card_y < top_y + ibr_lv_sy(sh, 24)) {
+        card_y = top_y + ibr_lv_sy(sh, 24);
+    }
 
     lv_obj_t *card = ibr_lv_make_box(root, pad, card_y, iw, card_h);
     lv_obj_set_style_bg_color(card, ibr_lv_bg(sh), 0);
@@ -751,8 +773,7 @@ static void build_modal_card(ibr_lvgl_shell_t *sh, lv_obj_t *root,
     lv_obj_set_style_border_color(card, ibr_lv_fg(sh), 0);
     lv_obj_set_style_radius(card, ibr_lv_sx(sh, 12), 0);
 
-    int32_t inner_w = iw - 2 * card_pad;
-    int32_t iy      = card_pad;
+    int32_t iy = card_pad;
     if (mv->title != NULL && mv->title[0] != '\0') {
         lv_obj_t *tl = ibr_lv_make_label(sh, card, mv->title, ibr_lv_font_emphasis(sh),
                                          LV_TEXT_ALIGN_LEFT, false);
@@ -773,7 +794,7 @@ static void build_modal_card(ibr_lvgl_shell_t *sh, lv_obj_t *root,
         build_modal_progress_bar(sh, card, card_pad, inner_w, card_h, mv->progress_permille);
     }
 
-    build_modal_card_buttons(sh, root, mv, pad, iw, card_y + card_h + ibr_lv_sy(sh, 24),
+    build_modal_card_buttons(sh, root, mv, pad, iw, card_y + card_h + ibr_lv_sy(sh, 28),
                              btn_h, gap, bcnt);
 }
 
