@@ -137,7 +137,7 @@ static bool mock_get_item(void *raw, uint32_t idx, ibr_list_item_t *out) {
     mock_ctx_t *m = (mock_ctx_t *)raw;
     if (idx >= 7u) return false;
     out->title      = (idx == 0u) ? "测试书籍 A" : "测试书籍 B";
-    out->subtitle   = "作者样例";
+    out->subtitle   = (idx == 0u) ? "[俄]作者著\n王语之\xE2\x80\x83译 · 第 2/24 章" : "作者样例";
     out->meta_right = "12 章 · 已读 42%";
     out->badge      = (idx == 0u) ? "已缓存" : NULL;
     out->cover      = (idx == 0u) ? &m->cover_bmp : NULL;

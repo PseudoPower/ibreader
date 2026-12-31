@@ -416,14 +416,76 @@ lv_obj_t *ibr_lv_make_box(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int
     return obj;
 }
 
+/* Flatten newlines, tabs, and wide Unicode spaces (e.g. U+2003 EM SPACE, U+3000)
+ * into single ASCII spaces so single-line LVGL labels never wrap or overlap rows. */
+static void set_single_line_text(lv_obj_t *lbl, const char *text) {
+    if (text == NULL || text[0] == '\0') {
+        lv_label_set_text(lbl, "");
+        return;
+    }
+    char flat[256];
+    size_t out = 0u;
+    bool prev_sp = true;
+    const unsigned char *p = (const unsigned char *)text;
+    while (*p != '\0' && out + 1u < sizeof(flat)) {
+        bool is_ws = false;
+        size_t adv = 1u;
+        if (*p == '\r' || *p == '\n' || *p == '\t' || *p == ' ') {
+            is_ws = true;
+        } else if (p[0] == 0xC2u && p[1] == 0xA0u) {
+            is_ws = true;
+            adv   = 2u;
+        } else if (p[0] == 0xE2u && p[1] == 0x80u && p[2] >= 0x80u && p[2] <= 0x8Bu) {
+            is_ws = true;
+            adv   = 3u;
+        } else if (p[0] == 0xE3u && p[1] == 0x80u && p[2] == 0x80u) {
+            is_ws = true;
+            adv   = 3u;
+        }
+        if (is_ws) {
+            if (!prev_sp) {
+                flat[out++] = ' ';
+                prev_sp     = true;
+            }
+            p += adv;
+        } else {
+            flat[out++] = (char)(*p++);
+            prev_sp     = false;
+        }
+    }
+    /* Avoid splitting a multi-byte UTF-8 sequence if truncated at buffer end */
+    if (*p != '\0') {
+        while (out > 0u && ((unsigned char)flat[out - 1u] & 0xC0u) == 0x80u) {
+            out--;
+        }
+        if (out > 0u && ((unsigned char)flat[out - 1u] & 0x80u) != 0u) {
+            out--;
+        }
+    }
+    while (out > 0u && flat[out - 1u] == ' ') {
+        out--;
+    }
+    flat[out] = '\0';
+    lv_label_set_text(lbl, flat);
+}
+
 lv_obj_t *ibr_lv_make_label(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
                             const char *text, const lv_font_t *font,
                             lv_text_align_t align, bool wrap) {
+    const lv_font_t *f = (font != NULL) ? font : ibr_lv_font_body(sh);
     lv_obj_t *lbl = lv_label_create(parent);
     lv_obj_remove_style_all(lbl);
-    lv_label_set_text(lbl, (text != NULL) ? text : "");
-    lv_label_set_long_mode(lbl, wrap ? LV_LABEL_LONG_MODE_WRAP : LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_style_text_font(lbl, (font != NULL) ? font : ibr_lv_font_body(sh), 0);
+    if (wrap) {
+        lv_label_set_text(lbl, (text != NULL) ? text : "");
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_WRAP);
+    } else {
+        set_single_line_text(lbl, text);
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_DOTS);
+        if (f != NULL && f->line_height > 0) {
+            lv_obj_set_height(lbl, (int32_t)f->line_height);
+        }
+    }
+    lv_obj_set_style_text_font(lbl, f, 0);
     lv_obj_set_style_text_color(lbl, ibr_lv_fg(sh), 0);
     lv_obj_set_style_text_align(lbl, align, 0);
     return lbl;
@@ -446,12 +508,16 @@ lv_obj_t *ibr_lv_make_pill_btn(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
         lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
     }
 
+    const lv_font_t *cf = ibr_lv_font_caption(sh);
     lv_obj_t *lbl = lv_label_create(btn);
     lv_obj_remove_style_all(lbl);
-    lv_label_set_text(lbl, (label != NULL) ? label : "");
+    set_single_line_text(lbl, label);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_width(lbl, (w > 8) ? (w - 8) : w);
-    lv_obj_set_style_text_font(lbl, ibr_lv_font_caption(sh), 0);
+    if (cf != NULL && cf->line_height > 0) {
+        lv_obj_set_height(lbl, (int32_t)cf->line_height);
+    }
+    lv_obj_set_style_text_font(lbl, cf, 0);
     lv_obj_set_style_text_color(lbl, active ? bg : fg, 0);
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(lbl);
