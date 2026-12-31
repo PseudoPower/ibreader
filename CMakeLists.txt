@@ -5,19 +5,44 @@ cmake_minimum_required(VERSION 3.16)
 # plus cross-platform libs/pal headers and libs/ui core). Depends on inkbook.
 # ---------------------------------------------------------------------------
 if(ESP_PLATFORM)
-    file(GLOB IBR_READER_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/libs/reader/src/*.c")
-    file(GLOB IBR_UI_SRCS     "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui/src/*.c")
+    file(GLOB IBR_READER_SRCS  "${CMAKE_CURRENT_SOURCE_DIR}/libs/reader/src/*.c")
+    file(GLOB IBR_CORE_SRCS    "${CMAKE_CURRENT_SOURCE_DIR}/libs/core/src/*.c")
+    file(GLOB IBR_UI_SRCS      "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui/src/*.c")
+    file(GLOB IBR_UI_LVGL_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui_lvgl/src/*.c")
     idf_component_register(
         SRCS
             ${IBR_READER_SRCS}
+            ${IBR_CORE_SRCS}
             ${IBR_UI_SRCS}
         INCLUDE_DIRS
             "libs/reader/include"
             "libs/pal/include"
+            "libs/core/include"
             "libs/ui/include"
+            "libs/ui_lvgl/include"
         REQUIRES
             inkbook
     )
+    # Pass 2 only: automatically attach optional cross-platform LVGL 9.x shell
+    # whenever LVGL is present in the ESP-IDF project (lvgl__lvgl or lvgl).
+    if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+        idf_build_get_property(_ibr_build_components BUILD_COMPONENTS)
+        set(_ibr_lvgl_comp "")
+        foreach(_lv_cand IN ITEMS lvgl__lvgl lvgl)
+            if("${_lv_cand}" IN_LIST _ibr_build_components)
+                set(_ibr_lvgl_comp "${_lv_cand}")
+                break()
+            endif()
+        endforeach()
+        if(_ibr_lvgl_comp)
+            idf_component_get_property(_ibr_lvgl_lib ${_ibr_lvgl_comp} COMPONENT_LIB)
+            if(_ibr_lvgl_lib)
+                target_sources(${COMPONENT_LIB} PRIVATE ${IBR_UI_LVGL_SRCS})
+                target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui_lvgl/src")
+                target_link_libraries(${COMPONENT_LIB} PUBLIC ${_ibr_lvgl_lib})
+            endif()
+        endif()
+    endif()
     set_property(TARGET ${COMPONENT_LIB} PROPERTY C_STANDARD 11)
     target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Wshadow)
     return()
@@ -41,6 +66,8 @@ endif()
 
 option(IBR_BUILD_APPS  "Build ibreader desktop / CLI executables" ${IBR_IS_TOP_LEVEL})
 option(IBR_BUILD_TESTS "Build ibreader unit and headless UI tests" ${IBR_IS_TOP_LEVEL})
+option(IBR_BUILD_LVGL  "Build cross-platform LVGL 9.x default UI shell (ibreader::ui_lvgl)" OFF)
+set(IBR_LVGL_DIR "" CACHE PATH "Path to LVGL 9.x source tree (used when IBR_BUILD_LVGL=ON)")
 option(IBR_SANITIZE    "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
 set(IBR_STRICT_WARN_FLAGS
@@ -99,7 +126,24 @@ if(NOT IBR_SANITIZE AND NOT CMAKE_C_FLAGS MATCHES "fsanitize")
     target_compile_options(reader PRIVATE -Wframe-larger-than=512)
 endif()
 
-# Layer 2: Pure C11 Declarative 5-View E-Ink UI Shell & Built-in Local Provider
+# Layer 2A: Headless E-Ink Reader Core (zero UI drawing, zero LVGL/SDL/IDF)
+add_library(ibr_core STATIC
+    libs/core/src/ibr_core.c
+)
+add_library(ibreader::core ALIAS ibr_core)
+target_include_directories(ibr_core
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/pal/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/core/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui/include"
+)
+target_link_libraries(ibr_core PUBLIC ibreader::reader)
+target_compile_options(ibr_core PRIVATE ${IBR_STRICT_WARN_FLAGS} -Wconversion)
+if(NOT IBR_SANITIZE AND NOT CMAKE_C_FLAGS MATCHES "fsanitize")
+    target_compile_options(ibr_core PRIVATE -Wframe-larger-than=512)
+endif()
+
+# Layer 2B: Pure C11 Minimal Software-Wireframe Shell & Built-in Local Provider
 add_library(ibr_ui STATIC
     libs/ui/src/ibr_ui_draw.c
     libs/ui/src/ibr_ui_views.c
@@ -111,11 +155,12 @@ add_library(ibreader::ui ALIAS ibr_ui)
 target_include_directories(ibr_ui
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/pal/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/core/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui/include"
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui/src"
 )
-target_link_libraries(ibr_ui PUBLIC ibreader::reader)
+target_link_libraries(ibr_ui PUBLIC ibreader::core)
 target_compile_options(ibr_ui PRIVATE ${IBR_STRICT_WARN_FLAGS} -Wconversion)
 if(NOT IBR_SANITIZE AND NOT CMAKE_C_FLAGS MATCHES "fsanitize")
     target_compile_options(ibr_ui PRIVATE -Wframe-larger-than=512)
@@ -126,9 +171,10 @@ add_library(ibreader_sdk INTERFACE)
 add_library(ibreader::sdk ALIAS ibreader_sdk)
 target_include_directories(ibreader_sdk INTERFACE
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/pal/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/libs/core/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui/include"
 )
-target_link_libraries(ibreader_sdk INTERFACE ibreader::reader ibreader::ui)
+target_link_libraries(ibreader_sdk INTERFACE ibreader::reader ibreader::core ibreader::ui)
 
 # POSIX / desktop font & image adapters (always built so subprojects like
 # weread-app can link ibreader::pal_posix even when IBR_BUILD_APPS=OFF)
@@ -269,4 +315,55 @@ if(IBR_BUILD_TESTS)
     )
     target_compile_options(test_pal_ui_shell PRIVATE ${IBR_STRICT_WARN_FLAGS})
     add_test(NAME test_pal_ui_shell COMMAND test_pal_ui_shell)
+endif()
+
+# Optional Layer 2C: Cross-Platform LVGL 9.x Default Pretty E-Ink UI Shell
+if(IBR_BUILD_LVGL)
+    if(NOT TARGET lvgl)
+        set(_ibr_lvgl_dir "${IBR_LVGL_DIR}")
+        if(NOT _ibr_lvgl_dir)
+            foreach(_lv_cand IN ITEMS
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lvgl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../eink-firmware/managed_components/lvgl__lvgl"
+            )
+                if(EXISTS "${_lv_cand}/CMakeLists.txt")
+                    set(_ibr_lvgl_dir "${_lv_cand}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+        if(NOT _ibr_lvgl_dir OR NOT EXISTS "${_ibr_lvgl_dir}/CMakeLists.txt")
+            message(FATAL_ERROR "IBR_BUILD_LVGL=ON requires LVGL 9.x; set -DIBR_LVGL_DIR=<path>")
+        endif()
+        set(LV_BUILD_CONF_PATH "${CMAKE_CURRENT_SOURCE_DIR}/tests/lvgl_conf/lv_conf.h" CACHE PATH "" FORCE)
+        set(CONFIG_LV_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(CONFIG_LV_BUILD_DEMOS OFF CACHE BOOL "" FORCE)
+        set(CONFIG_LV_USE_THORVG_INTERNAL OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${_ibr_lvgl_dir}" "${CMAKE_CURRENT_BINARY_DIR}/lvgl" EXCLUDE_FROM_ALL)
+    endif()
+
+    add_library(ibr_ui_lvgl STATIC
+        libs/ui_lvgl/src/ibr_lvgl_style.c
+        libs/ui_lvgl/src/ibr_lvgl_views.c
+        libs/ui_lvgl/src/ibr_lvgl_shell.c
+    )
+    add_library(ibreader::ui_lvgl ALIAS ibr_ui_lvgl)
+    target_include_directories(ibr_ui_lvgl
+        PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui_lvgl/include"
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui_lvgl/src"
+    )
+    target_link_libraries(ibr_ui_lvgl PUBLIC ibreader::core lvgl)
+    target_compile_options(ibr_ui_lvgl PRIVATE -Wall -Wextra -Werror -Wshadow)
+    if(NOT IBR_SANITIZE AND NOT CMAKE_C_FLAGS MATCHES "fsanitize")
+        target_compile_options(ibr_ui_lvgl PRIVATE -Wframe-larger-than=512)
+    endif()
+
+    if(IBR_BUILD_TESTS)
+        add_executable(test_ui_lvgl tests/test_ui_lvgl.c)
+        target_link_libraries(test_ui_lvgl PRIVATE ibreader::ui_lvgl ibr_pal_posix)
+        target_compile_options(test_ui_lvgl PRIVATE -Wall -Wextra -Werror -Wshadow)
+        add_test(NAME test_ui_lvgl COMMAND test_ui_lvgl)
+    endif()
 endif()

@@ -15,7 +15,7 @@ static const char *image_mode_name(uint8_t mode) {
  * ------------------------------------------------------------------------- */
 static int32_t render_top_status_bar(ibr_shell_t *sh, const char *heading,
                                      const char *status_text) {
-    rd_fb_t *fb = &sh->work_fb;
+    rd_fb_t *fb = ibr_core_work_fb(sh->core);
     uint16_t hdr_px  = (fb->width >= 480u) ? 20u : 14u;
     uint16_t meta_px = (fb->width >= 480u) ? 15u : 11u;
     const rd_face_t *hface = ibr_resolve_ui_face(&sh->pal.ui_font, hdr_px, true);
@@ -66,8 +66,12 @@ static int32_t render_top_status_bar(ibr_shell_t *sh, const char *heading,
 
     /* Left side: heading ( fallback to active provider display_name ) */
     const char *title = heading;
-    if ((title == NULL || title[0] == '\0') && sh->active_prov < sh->provider_count) {
-        title = sh->providers[sh->active_prov].prov->display_name;
+    if ((title == NULL || title[0] == '\0')) {
+        const ibr_provider_t *ap = ibr_core_provider_desc(
+            sh->core, ibr_core_active_provider_index(sh->core));
+        if (ap != NULL) {
+            title = ap->display_name;
+        }
     }
     if (title != NULL && hface != NULL) {
         int32_t avail_w = (int32_t)fb->width - pad * 2 - right_w - 12;
@@ -84,10 +88,11 @@ static int32_t render_top_status_bar(ibr_shell_t *sh, const char *heading,
  * IBR_VIEW_LIST Renderer (5 cover cards/page OR 10 compact indented rows/page)
  * ------------------------------------------------------------------------- */
 static void render_list_toolbar(ibr_shell_t *sh, int32_t *inout_y, int32_t pad) {
-    rd_fb_t *fb = &sh->work_fb;
-    const ibr_list_view_t *lv = &sh->cur_view.list;
+    rd_fb_t *fb = ibr_core_work_fb(sh->core);
+    const ibr_list_view_t *lv = &ibr_core_current_view(sh->core)->list;
     uint8_t base_cnt = (lv->toolbar_actions != NULL) ? lv->toolbar_count : 0u;
-    bool has_switch  = (sh->provider_count > 1u);
+    uint32_t pcnt    = ibr_core_provider_count(sh->core);
+    bool has_switch  = (pcnt > 1u);
     uint8_t total    = base_cnt + (has_switch ? 1u : 0u);
     sh->hit_toolbar_count = 0u;
     if (total == 0u) {
@@ -124,9 +129,9 @@ static void render_list_toolbar(ibr_shell_t *sh, int32_t *inout_y, int32_t pad) 
             ibr_strbuf_t sb;
             ibr_sb_init(&sb, sh->fmt_a, sizeof(sh->fmt_a));
             ibr_sb_str(&sb, "书源 ");
-            ibr_sb_u32(&sb, sh->active_prov + 1u);
+            ibr_sb_u32(&sb, ibr_core_active_provider_index(sh->core) + 1u);
             ibr_sb_ch(&sb, '/');
-            ibr_sb_u32(&sb, sh->provider_count);
+            ibr_sb_u32(&sb, pcnt);
             label  = sh->fmt_a;
             act_id = IBR_SYNTH_SWITCH_ACT_ID;
         }
@@ -187,7 +192,7 @@ static void render_list_toolbar(ibr_shell_t *sh, int32_t *inout_y, int32_t pad) 
 static void render_list_card_row(ibr_shell_t *sh, int32_t rx, int32_t ry,
                                  int32_t rw, int32_t rh, bool selected,
                                  const ibr_list_item_t *it) {
-    rd_fb_t *fb = &sh->work_fb;
+    rd_fb_t *fb = ibr_core_work_fb(sh->core);
     uint16_t t_px = (fb->width >= 480u) ? 20u : 14u;
     uint16_t s_px = (fb->width >= 480u) ? 16u : 12u;
     const rd_face_t *tface = ibr_resolve_ui_face(&sh->pal.ui_font, t_px, true);
@@ -269,7 +274,7 @@ static void render_list_card_row(ibr_shell_t *sh, int32_t rx, int32_t ry,
 static void render_list_compact_row(ibr_shell_t *sh, int32_t rx, int32_t ry,
                                     int32_t rw, int32_t rh, bool selected,
                                     const ibr_list_item_t *it) {
-    rd_fb_t *fb = &sh->work_fb;
+    rd_fb_t *fb = ibr_core_work_fb(sh->core);
     uint16_t b_px = (fb->width >= 480u) ? 18u : 13u;
     const rd_face_t *bface = ibr_resolve_ui_face(&sh->pal.ui_font, b_px, false);
 
@@ -319,8 +324,8 @@ static void render_list_compact_row(ibr_shell_t *sh, int32_t rx, int32_t ry,
 }
 
 void ibr_ui_render_list_view(ibr_shell_t *sh) {
-    rd_fb_t *fb = &sh->work_fb;
-    const ibr_list_view_t *lv = &sh->cur_view.list;
+    rd_fb_t *fb = ibr_core_work_fb(sh->core);
+    const ibr_list_view_t *lv = &ibr_core_current_view(sh->core)->list;
     ibr_fb_clear(fb, 0xFFu);
     memset(&sh->hit_prev_page, 0, sizeof(sh->hit_prev_page));
     memset(&sh->hit_next_page, 0, sizeof(sh->hit_next_page));
@@ -341,19 +346,11 @@ void ibr_ui_render_list_view(ibr_shell_t *sh) {
         list_h = 40;
     }
 
-    uint32_t per_page = lv->with_covers ? 5u : 10u;
+    uint32_t per_page    = ibr_core_list_per_page(sh->core);
     uint32_t total_items = lv->item_count;
-    uint32_t total_pages = (total_items == 0u)
-                         ? 1u
-                         : ((total_items + per_page - 1u) / per_page);
-    if (sh->list_selected >= total_items && total_items > 0u) {
-        sh->list_selected = total_items - 1u;
-    }
-    if (total_items > 0u) {
-        sh->list_page = sh->list_selected / per_page;
-    } else {
-        sh->list_page = 0u;
-    }
+    uint32_t total_pages = ibr_core_list_page_count(sh->core);
+    uint32_t cur_sel     = ibr_core_list_selected(sh->core);
+    uint32_t cur_page    = ibr_core_list_page(sh->core);
 
     if (total_items == 0u || lv->get_item == NULL) {
         const char *empty = "暂无内容";
@@ -366,14 +363,13 @@ void ibr_ui_render_list_view(ibr_shell_t *sh) {
                                            empty, strlen(empty), false, 0x44u);
         }
     } else {
-        void *prov_ctx = (sh->active_prov < sh->provider_count)
-                       ? sh->providers[sh->active_prov].ctx
-                       : NULL;
+        void *prov_ctx = ibr_core_provider_ctx(
+            sh->core, ibr_core_active_provider_index(sh->core));
         int32_t row_h = list_h / (int32_t)per_page;
         if (row_h < 18) {
             row_h = 18;
         }
-        uint32_t start_idx = sh->list_page * per_page;
+        uint32_t start_idx = cur_page * per_page;
         int32_t rw = (int32_t)fb->width - pad * 2;
 
         for (uint32_t r = 0u; r < per_page && (start_idx + r) < total_items; r++) {
@@ -383,7 +379,7 @@ void ibr_ui_render_list_view(ibr_shell_t *sh) {
                 continue;
             }
             int32_t ry = list_y + (int32_t)r * row_h;
-            bool sel = (!sh->list_focus_toolbar) && (abs_idx == sh->list_selected);
+            bool sel = (!sh->list_focus_toolbar) && (abs_idx == cur_sel);
             if (lv->with_covers) {
                 render_list_card_row(sh, pad, ry, rw, row_h, sel, &sh->scratch_item);
             } else {
@@ -411,11 +407,11 @@ void ibr_ui_render_list_view(ibr_shell_t *sh) {
 
         (void)ibr_fb_draw_utf8_clipped(fb, fface, pad, fbase, pw + 8,
                                        prev_lbl, strlen(prev_lbl), false,
-                                       (sh->list_page > 0u) ? 0x00u : 0x88u);
+                                       (cur_page > 0u) ? 0x00u : 0x88u);
         (void)ibr_fb_draw_utf8_clipped(fb, fface, (int32_t)fb->width - pad - nw,
                                        fbase, nw + 8, next_lbl, strlen(next_lbl),
                                        false,
-                                       (sh->list_page + 1u < total_pages) ? 0x00u : 0x88u);
+                                       (cur_page + 1u < total_pages) ? 0x00u : 0x88u);
 
         sh->hit_prev_page.x = 0;
         sh->hit_prev_page.y = (int16_t)fy;
@@ -429,7 +425,7 @@ void ibr_ui_render_list_view(ibr_shell_t *sh) {
 
         ibr_strbuf_t sb;
         ibr_sb_init(&sb, sh->fmt_a, sizeof(sh->fmt_a));
-        ibr_sb_u32(&sb, sh->list_page + 1u);
+        ibr_sb_u32(&sb, cur_page + 1u);
         ibr_sb_str(&sb, " / ");
         ibr_sb_u32(&sb, total_pages);
         int32_t cw = ibr_measure_utf8(fface, sh->fmt_a, sb.len);
@@ -442,10 +438,11 @@ void ibr_ui_render_list_view(ibr_shell_t *sh) {
  * IBR_VIEW_MODAL Renderer (Title + Wrapped Body + QR/Bitmap + Progress + Buttons)
  * ------------------------------------------------------------------------- */
 static void render_modal_switch_pill(ibr_shell_t *sh, int32_t top_y) {
-    if (sh->provider_count <= 1u) {
+    uint32_t pcnt = ibr_core_provider_count(sh->core);
+    if (pcnt <= 1u) {
         return;
     }
-    rd_fb_t *fb = &sh->work_fb;
+    rd_fb_t *fb = ibr_core_work_fb(sh->core);
     uint16_t spx = (fb->width >= 480u) ? 15u : 11u;
     const rd_face_t *sface = ibr_resolve_ui_face(&sh->pal.ui_font, spx, false);
     if (sface == NULL) {
@@ -454,9 +451,9 @@ static void render_modal_switch_pill(ibr_shell_t *sh, int32_t top_y) {
     ibr_strbuf_t sb;
     ibr_sb_init(&sb, sh->fmt_a, sizeof(sh->fmt_a));
     ibr_sb_str(&sb, "切换书源 ");
-    ibr_sb_u32(&sb, sh->active_prov + 1u);
+    ibr_sb_u32(&sb, ibr_core_active_provider_index(sh->core) + 1u);
     ibr_sb_ch(&sb, '/');
-    ibr_sb_u32(&sb, sh->provider_count);
+    ibr_sb_u32(&sb, pcnt);
     int32_t pw = ibr_measure_utf8(sface, sh->fmt_a, sb.len) + 16;
     int32_t ph = (int32_t)sface->line_height + 10;
     int32_t px = (int32_t)fb->width - pw - 14;
@@ -476,8 +473,8 @@ static void render_modal_progress_and_buttons(ibr_shell_t *sh,
                                               int32_t card_x, int32_t card_y,
                                               int32_t card_w, int32_t card_h,
                                               int32_t cur_y, int32_t body_limit_y) {
-    rd_fb_t *fb = &sh->work_fb;
-    const ibr_modal_view_t *mv = &sh->cur_view.modal;
+    rd_fb_t *fb = ibr_core_work_fb(sh->core);
+    const ibr_modal_view_t *mv = &ibr_core_current_view(sh->core)->modal;
     int32_t inner_x = card_x + 18;
     int32_t inner_w = card_w - 36;
 
@@ -559,8 +556,8 @@ static void render_modal_progress_and_buttons(ibr_shell_t *sh,
 }
 
 void ibr_ui_render_modal_view(ibr_shell_t *sh) {
-    rd_fb_t *fb = &sh->work_fb;
-    const ibr_modal_view_t *mv = &sh->cur_view.modal;
+    rd_fb_t *fb = ibr_core_work_fb(sh->core);
+    const ibr_modal_view_t *mv = &ibr_core_current_view(sh->core)->modal;
     ibr_fb_clear(fb, 0xFFu);
     sh->hit_modal_count = 0u;
     memset(&sh->hit_switch_pill, 0, sizeof(sh->hit_switch_pill));
@@ -641,11 +638,12 @@ void ibr_ui_render_modal_view(ibr_shell_t *sh) {
  * IBR_VIEW_READER Bottom Reading Footer & Missing-Chapter Banner
  * ------------------------------------------------------------------------- */
 void ibr_ui_render_reader_chrome(ibr_shell_t *sh) {
-    if (!sh->in_reader || !sh->session.active) {
+    const rd_session_t *sess = ibr_core_reader_session(sh->core);
+    if (sess == NULL) {
         return;
     }
-    rd_fb_t *fb = &sh->work_fb;
-    (void)rd_session_get_page_info(&sh->session, &sh->scratch_pinfo);
+    rd_fb_t *fb = ibr_core_work_fb(sh->core);
+    (void)rd_session_get_page_info(sess, &sh->scratch_pinfo);
     const rd_page_info_t *pi = &sh->scratch_pinfo;
 
     uint16_t fpx = (fb->width >= 480u) ? 14u : 11u;
@@ -674,7 +672,7 @@ void ibr_ui_render_reader_chrome(ibr_shell_t *sh) {
 
     int32_t fh  = (int32_t)fface->line_height + 10;
     int32_t fy  = (int32_t)fb->height - fh;
-    int32_t pad = (int32_t)sh->session.layout_cfg.margin_left;
+    int32_t pad = (int32_t)sess->layout_cfg.margin_left;
     if (pad < 10) pad = 10;
 
     ibr_fb_fill_rect(fb, 0, fy, (int32_t)fb->width, fh, 0xFFu);
@@ -686,7 +684,7 @@ void ibr_ui_render_reader_chrome(ibr_shell_t *sh) {
     ibr_sb_str(&rb, "Ch ");
     ibr_sb_u32(&rb, pi->chapter_index + 1u);
     ibr_sb_ch(&rb, '/');
-    ibr_sb_u32(&rb, sh->session.chapter_count);
+    ibr_sb_u32(&rb, sess->chapter_count);
     ibr_sb_str(&rb, "  ");
     ibr_sb_u32(&rb, pi->page_index + 1u);
     ibr_sb_ch(&rb, '/');
@@ -713,7 +711,7 @@ void ibr_ui_render_reader_chrome(ibr_shell_t *sh) {
                                    (int32_t)fb->width - pad - rx + 2,
                                    sh->fmt_b, rb.len, false, 0x33u);
 
-    const char *btitle = sh->cur_view.reader.book_title;
+    const char *btitle = ibr_core_current_view(sh->core)->reader.book_title;
     if (btitle != NULL && btitle[0] != '\0' && rx > pad + 32) {
         (void)ibr_fb_draw_utf8_clipped(fb, fface, pad, base_y, rx - pad - 12,
                                        btitle, strlen(btitle), false, 0x33u);
@@ -746,8 +744,9 @@ void ibr_ui_populate_sheet_items(ibr_shell_t *sh) {
     sh->sheet_labels[n]  = "查看本页脚注";
     n++;
 
-    const ibr_action_item_t *macts = sh->cur_view.reader.menu_actions;
-    uint8_t mcnt = (macts != NULL) ? sh->cur_view.reader.menu_action_count : 0u;
+    const ibr_view_desc_t *view = ibr_core_current_view(sh->core);
+    const ibr_action_item_t *macts = view->reader.menu_actions;
+    uint8_t mcnt = (macts != NULL) ? view->reader.menu_action_count : 0u;
     for (uint8_t i = 0u; i < mcnt && (n + 2u) < IBR_SHEET_MAX_ITEMS; i++) {
         sh->sheet_kinds[n]   = (uint8_t)IBR_SITEM_PROVIDER;
         sh->sheet_act_ids[n] = macts[i].action_id;
@@ -772,7 +771,7 @@ void ibr_ui_populate_sheet_items(ibr_shell_t *sh) {
 }
 
 static void render_footnotes_sheet(ibr_shell_t *sh) {
-    rd_fb_t *fb = &sh->work_fb;
+    rd_fb_t *fb = ibr_core_work_fb(sh->core);
     uint16_t tpx = (fb->width >= 480u) ? 20u : 14u;
     uint16_t bpx = (fb->width >= 480u) ? 17u : 12u;
     const rd_face_t *tface = ibr_resolve_ui_face(&sh->pal.ui_font, tpx, true);
@@ -794,8 +793,8 @@ static void render_footnotes_sheet(ibr_shell_t *sh) {
     ibr_fb_fill_rect(fb, 0, sh_y, (int32_t)fb->width, sh_h, 0xFFu);
     ibr_fb_stroke_rect(fb, 0, sh_y, (int32_t)fb->width, sh_h, 2, 0x00u);
 
-    uint16_t got = rd_session_get_page_footnotes(&sh->session, sh->scratch_notes, 8u);
-    uint16_t tot = rd_session_get_page_footnotes(&sh->session, NULL, 0u);
+    uint16_t got = ibr_core_reader_footnotes(sh->core, sh->scratch_notes, 8u);
+    uint16_t tot = ibr_core_reader_footnotes(sh->core, NULL, 0u);
 
     ibr_strbuf_t hb;
     ibr_sb_init(&hb, sh->fmt_a, sizeof(sh->fmt_a));
@@ -845,7 +844,7 @@ void ibr_ui_render_sheet_overlay(ibr_shell_t *sh) {
     }
 
     ibr_ui_populate_sheet_items(sh);
-    rd_fb_t *fb = &sh->work_fb;
+    rd_fb_t *fb = ibr_core_work_fb(sh->core);
     uint16_t tpx = (fb->width >= 480u) ? 20u : 14u;
     uint16_t bpx = (fb->width >= 480u) ? 18u : 13u;
     const rd_face_t *tface = ibr_resolve_ui_face(&sh->pal.ui_font, tpx, true);
@@ -879,9 +878,7 @@ void ibr_ui_render_sheet_overlay(ibr_shell_t *sh) {
                                    true, 0x00u);
     ibr_fb_fill_rect(fb, 2, sh_y + hdr_h, (int32_t)fb->width - 4, 2, 0x00u);
 
-    uint16_t fn_cnt = sh->session.active
-                    ? rd_session_get_page_footnotes(&sh->session, NULL, 0u)
-                    : 0u;
+    uint16_t fn_cnt = ibr_core_reader_footnotes(sh->core, NULL, 0u);
     int32_t list_y = sh_y + hdr_h + 6;
     int32_t rw = (int32_t)fb->width - pad * 2;
 
@@ -904,10 +901,10 @@ void ibr_ui_render_sheet_overlay(ibr_shell_t *sh) {
         ibr_sb_init(&mb, sh->fmt_b, sizeof(sh->fmt_b));
         if (sh->sheet_kinds[i] == (uint8_t)IBR_SITEM_FONT_INC
             || sh->sheet_kinds[i] == (uint8_t)IBR_SITEM_FONT_DEC) {
-            ibr_sb_u32(&mb, (uint32_t)sh->font_size_px);
+            ibr_sb_u32(&mb, (uint32_t)ibr_core_get_font_size(sh->core));
             ibr_sb_str(&mb, " px");
         } else if (sh->sheet_kinds[i] == (uint8_t)IBR_SITEM_IMG_MODE) {
-            ibr_sb_str(&mb, image_mode_name(sh->image_mode));
+            ibr_sb_str(&mb, image_mode_name(ibr_core_get_image_mode(sh->core)));
         } else if (sh->sheet_kinds[i] == (uint8_t)IBR_SITEM_FOOTNOTES) {
             ibr_sb_u32(&mb, (uint32_t)fn_cnt);
             ibr_sb_str(&mb, " 条");

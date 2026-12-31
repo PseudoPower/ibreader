@@ -2,7 +2,6 @@
 #define IBR_UI_INTERNAL_H
 
 #include <limits.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -12,6 +11,7 @@
 #include "ikb/ikb_chapter.h"
 #include "ikb/ikb_codec.h"
 #include "ikb/ikb_types.h"
+#include "ibr_core/ibr_core.h"
 #include "ibr_pal/ibr_pal.h"
 #include "ibr_ui/ibr_local_provider.h"
 #include "ibr_ui/ibr_plugin.h"
@@ -65,9 +65,9 @@ int32_t ibr_fb_draw_utf8_wrapped(rd_fb_t *fb, const rd_face_t *face,
                                  uint8_t fg_l8, bool align_center);
 
 /* -------------------------------------------------------------------------
- * Shell internal types & pre-render pool (ibr_shell.c / ibr_ui_views.c)
+ * Minimal SW-Wireframe Shell Wrapper (`ibr_shell.c` / `ibr_ui_views.c`)
+ * Delegates all provider/session/prerender/suspend orchestration to `core`.
  * ------------------------------------------------------------------------- */
-#define IBR_PRERENDER_SLOTS       3u
 #define IBR_SHEET_MAX_ITEMS       16u
 #define IBR_MAX_TOOLBAR_BTNS      10u
 #define IBR_MAX_MODAL_BTNS        8u
@@ -96,119 +96,45 @@ typedef struct {
     int16_t h;
 } ibr_rect_t;
 
-typedef struct {
-    bool            allocated;
-    bool            valid;
-    bool            queued;
-    uint64_t        doc_gen;
-    uint32_t        layout_epoch;
-    uint32_t        chapter_index;
-    uint32_t        page_index;
-    ikb_pixel_fmt_t fmt;
-    rd_fb_t         fb;
-    size_t          buf_bytes;
-} ibr_prerender_slot_t;
-
-typedef struct {
-    const ibr_provider_t *prov;
-    void                 *ctx;
-} ibr_mounted_prov_t;
-
 struct ibr_shell_s {
-    ibr_pal_t             pal;
-    ibr_host_t            host;
-    ibr_display_caps_t    caps;
-    char                 *books_dir_copy;
-    char                 *cache_dir_copy;
+    ibr_core_t         *core;
+    ibr_pal_t           pal;
 
-    ibr_mounted_prov_t    providers[IBR_SHELL_MAX_PROVIDERS];
-    uint32_t              provider_count;
-    uint32_t              active_prov;
+    /* Scratch buffers kept off stack for < 512 B frame compliance */
+    ibr_list_item_t     scratch_item;
+    rd_page_info_t      scratch_pinfo;
+    rd_page_footnote_t  scratch_notes[8];
+    char                fmt_a[128];
+    char                fmt_b[128];
 
-    /* Primary software framebuffer */
-    rd_fb_t               work_fb;
-    size_t                work_fb_bytes;
+    /* List focus & hit rects */
+    bool                list_focus_toolbar;
+    uint8_t             list_toolbar_focus;
+    uint8_t             hit_toolbar_count;
+    ibr_rect_t          hit_toolbar[IBR_MAX_TOOLBAR_BTNS];
+    uint32_t            hit_toolbar_act[IBR_MAX_TOOLBAR_BTNS];
+    uint8_t             hit_row_count;
+    ibr_rect_t          hit_rows[12];
+    ibr_rect_t          hit_prev_page;
+    ibr_rect_t          hit_next_page;
 
-    /* Cached view descriptor & scratch structs (kept off stack for <512B frame!) */
-    ibr_view_desc_t       cur_view;
-    ibr_list_item_t       scratch_item;
-    rd_session_cfg_t      scratch_scfg;
-    rd_page_info_t        scratch_pinfo;
-    rd_page_footnote_t    scratch_notes[8];
-    char                  fmt_a[128];
-    char                  fmt_b[128];
-
-    /* List navigation state, distinct-list view tracking & hit rects */
-    bool                  has_last_view;
-    ibr_view_kind_t       last_view_kind;
-    bool                  last_list_was_shelf;
-    uint64_t              active_list_sig;
-    bool                  has_saved_shelf[IBR_SHELL_MAX_PROVIDERS];
-    uint64_t              saved_shelf_sig[IBR_SHELL_MAX_PROVIDERS];
-    uint32_t              saved_shelf_selected[IBR_SHELL_MAX_PROVIDERS];
-    uint32_t              list_selected;
-    uint32_t              list_page;
-    bool                  list_focus_toolbar;
-    uint8_t               list_toolbar_focus;
-    uint8_t               hit_toolbar_count;
-    ibr_rect_t            hit_toolbar[IBR_MAX_TOOLBAR_BTNS];
-    uint32_t              hit_toolbar_act[IBR_MAX_TOOLBAR_BTNS];
-    uint8_t               hit_row_count;
-    ibr_rect_t            hit_rows[12];
-    ibr_rect_t            hit_prev_page;
-    ibr_rect_t            hit_next_page;
-
-    /* Modal navigation state & hit rects */
-    uint8_t               modal_btn_focus;
-    uint8_t               modal_last_count;
-    uint8_t               hit_modal_count;
-    ibr_rect_t            hit_modal_btns[IBR_MAX_MODAL_BTNS];
-    ibr_rect_t            hit_switch_pill;
-
-    /* Active reading session & monotonic doc_generation state */
-    bool                  in_reader;
-    rd_session_t          session;
-    ibr_doc_hooks_t       doc_hooks;
-    bool                  has_doc_hooks;
-    void                 *doc_ctx;
-    void                 *doc_source_ctx;
-    uint64_t              provider_doc_token;
-    uint64_t              next_doc_gen;
-    uint64_t              active_doc_gen;
-    uint32_t              layout_epoch;
-    uint64_t              last_turn_us;
-    uint32_t              prefetched_for_chapter;
-    uint16_t              font_size_px;
-    uint8_t               image_mode;
-    uint16_t              full_refresh_interval;
-    uint16_t              ui_fast_streak;
+    /* Modal focus & hit rects */
+    uint8_t             modal_btn_focus;
+    uint8_t             modal_last_count;
+    uint8_t             hit_modal_count;
+    ibr_rect_t          hit_modal_btns[IBR_MAX_MODAL_BTNS];
+    ibr_rect_t          hit_switch_pill;
 
     /* Reader overlay sheet (IBR_VIEW_SHEET) */
-    ibr_sheet_mode_t      sheet_mode;
-    uint8_t               sheet_focus;
-    uint8_t               sheet_count;
-    uint8_t               sheet_kinds[IBR_SHEET_MAX_ITEMS];
-    uint32_t              sheet_act_ids[IBR_SHEET_MAX_ITEMS];
-    const char           *sheet_labels[IBR_SHEET_MAX_ITEMS];
-    ibr_rect_t            hit_sheet_card;
-    ibr_rect_t            hit_sheet_rows[IBR_SHEET_MAX_ITEMS];
-    uint16_t              fn_scroll;
-
-    /* Background -1 / +1 / +2 page framebuffer pre-render pool */
-    bool                  enable_prerender;
-    bool                  prerender_busy;
-    ibr_prerender_slot_t  prerender[IBR_PRERENDER_SLOTS];
-
-    /* Lifecycle & telemetry counters */
-    bool                  suspended;
-    bool                  needs_redraw;
-    bool                  force_full_clean;
-    uint32_t              stale_notifications_dropped;
-    uint32_t              chapter_reloads_ok;
-    uint32_t              chapter_reloads_failed;
-    uint32_t              prerender_hits;
-    _Atomic uint32_t      prerender_jobs_done;
-    ikb_err_t             last_reload_err;
+    ibr_sheet_mode_t    sheet_mode;
+    uint8_t             sheet_focus;
+    uint8_t             sheet_count;
+    uint8_t             sheet_kinds[IBR_SHEET_MAX_ITEMS];
+    uint32_t            sheet_act_ids[IBR_SHEET_MAX_ITEMS];
+    const char         *sheet_labels[IBR_SHEET_MAX_ITEMS];
+    ibr_rect_t          hit_sheet_card;
+    ibr_rect_t          hit_sheet_rows[IBR_SHEET_MAX_ITEMS];
+    uint16_t            fn_scroll;
 };
 
 static inline bool ibr_rect_contains(const ibr_rect_t *r, int16_t x, int16_t y) {
