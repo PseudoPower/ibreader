@@ -96,6 +96,8 @@ struct ibr_core_s {
     uint32_t                chapter_reloads_failed;
     uint32_t                prerender_hits;
     _Atomic uint32_t        prerender_jobs_done;
+    _Atomic bool            prerender_running; /* batch submitted and not yet finished */
+    _Atomic bool            prerender_cancel;  /* worker stops at the next page boundary */
     ikb_err_t               last_reload_err;
 };
 
@@ -156,7 +158,24 @@ static void core_quiesce_prerender(ibr_core_t *c) {
     } else if (c->pal.task.wait_idle != NULL) {
         c->pal.task.wait_idle(c->pal.task.ctx);
     }
+    atomic_store_explicit(&c->prerender_running, false, memory_order_release);
     c->prerender_busy = false;
+}
+
+/* Like core_quiesce_prerender(), but asks the worker to drop the remaining
+ * queued pages so the caller waits for at most one in-flight page raster.
+ * Used on interactive paths (page turns, re-render) where the queued batch is
+ * about to be superseded anyway. */
+static void core_cancel_prerender(ibr_core_t *c) {
+    if (c == NULL) {
+        return;
+    }
+    atomic_store_explicit(&c->prerender_cancel, true, memory_order_release);
+    core_quiesce_prerender(c);
+    for (uint32_t i = 0u; i < IBR_CORE_PRERENDER_SLOTS; i++) {
+        c->prerender[i].queued = false; /* dropped slots stay invalid */
+    }
+    atomic_store_explicit(&c->prerender_cancel, false, memory_order_release);
 }
 
 static void core_quiesce_all_tasks(ibr_core_t *c) {
@@ -269,8 +288,12 @@ static void core_build_layout_cfg(const ibr_core_t *c, rd_layout_cfg_t *out) {
  * ------------------------------------------------------------------------- */
 static void core_prerender_worker_fn(void *arg) {
     ibr_core_t *c = (ibr_core_t *)arg;
-    if (c == NULL || !c->in_reader || !c->session.active
+    if (c == NULL) {
+        return;
+    }
+    if (!c->in_reader || !c->session.active
         || c->session.cur.missing || c->suspended) {
+        atomic_store_explicit(&c->prerender_running, false, memory_order_release);
         return;
     }
     const rd_image_decoder_t *dec = c->session.has_image_decoder
@@ -283,6 +306,10 @@ static void core_prerender_worker_fn(void *arg) {
             continue;
         }
         sl->queued = false;
+        if (atomic_load_explicit(&c->prerender_cancel, memory_order_acquire)) {
+            sl->valid = false;
+            continue;
+        }
         if (sl->doc_gen != c->active_doc_gen
             || sl->layout_epoch != c->layout_epoch
             || sl->chapter_index != c->session.cur.chapter_index
@@ -308,6 +335,7 @@ static void core_prerender_worker_fn(void *arg) {
                                             memory_order_relaxed);
         }
     }
+    atomic_store_explicit(&c->prerender_running, false, memory_order_release);
 }
 
 static const ibr_core_prerender_slot_t *core_find_prerender_hit(const ibr_core_t *c,
@@ -432,8 +460,10 @@ static void core_schedule_prerender(ibr_core_t *c) {
 
     if (any_queued) {
         c->prerender_busy = true;
+        atomic_store_explicit(&c->prerender_running, true, memory_order_release);
         if (c->pal.task.submit_prerender(c->pal.task.ctx,
                                          core_prerender_worker_fn, c) != IKB_OK) {
+            atomic_store_explicit(&c->prerender_running, false, memory_order_release);
             c->prerender_busy = false;
             for (uint32_t i = 0u; i < IBR_CORE_PRERENDER_SLOTS; i++) {
                 c->prerender[i].queued = false;
@@ -1298,6 +1328,23 @@ ikb_err_t ibr_core_poll_providers(ibr_core_t *c) {
     return IKB_OK;
 }
 
+ikb_err_t ibr_core_poll_providers_deferrable(ibr_core_t *c, bool *out_deferred) {
+    if (out_deferred != NULL) {
+        *out_deferred = false;
+    }
+    if (c == NULL) {
+        return IKB_ERR_INVALID_ARG;
+    }
+    if (!c->suspended
+        && atomic_load_explicit(&c->prerender_running, memory_order_acquire)) {
+        if (out_deferred != NULL) {
+            *out_deferred = true;
+        }
+        return IKB_OK;
+    }
+    return ibr_core_poll_providers(c);
+}
+
 const ibr_view_desc_t *ibr_core_current_view(const ibr_core_t *c) {
     return (c != NULL) ? &c->cur_view : NULL;
 }
@@ -1478,7 +1525,7 @@ ikb_err_t ibr_core_reader_next_page(ibr_core_t *c) {
     if (!ibr_core_in_reader(c) || c->suspended) {
         return IKB_ERR_INVALID_ARG;
     }
-    core_quiesce_prerender(c);
+    core_cancel_prerender(c);
     uint32_t prev_ch = c->session.cur.chapter_index;
     ikb_err_t err = rd_session_next_page(&c->session);
     if (err == IKB_OK) {
@@ -1498,7 +1545,7 @@ ikb_err_t ibr_core_reader_prev_page(ibr_core_t *c) {
     if (!ibr_core_in_reader(c) || c->suspended) {
         return IKB_ERR_INVALID_ARG;
     }
-    core_quiesce_prerender(c);
+    core_cancel_prerender(c);
     uint32_t prev_ch = c->session.cur.chapter_index;
     ikb_err_t err = rd_session_prev_page(&c->session);
     if (err == IKB_OK) {
@@ -1522,7 +1569,7 @@ ikb_err_t ibr_core_reader_goto_chapter(ibr_core_t *c, uint32_t chapter_index,
     if (chapter_index >= c->session.chapter_count) {
         return IKB_ERR_NOT_FOUND;
     }
-    core_quiesce_prerender(c);
+    core_cancel_prerender(c);
     ikb_err_t err = rd_session_goto_chapter(&c->session, chapter_index, text_offset);
     if (err == IKB_OK) {
         c->layout_epoch++;
@@ -1709,7 +1756,7 @@ ikb_err_t ibr_core_render_reader_page(ibr_core_t *c, bool overlay_open,
         return IKB_ERR_INVALID_ARG;
     }
 
-    core_quiesce_prerender(c);
+    core_cancel_prerender(c);
 
     uint32_t cur_ch = c->session.cur.chapter_index;
     uint32_t cur_p  = c->session.cur_page;

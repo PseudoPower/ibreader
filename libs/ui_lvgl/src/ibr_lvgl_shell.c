@@ -217,7 +217,9 @@ ikb_err_t ibr_lvgl_shell_poll(ibr_lvgl_shell_t *sh) {
     if (sh == NULL) {
         return IKB_ERR_INVALID_ARG;
     }
-    ikb_err_t err = ibr_core_poll_providers(sh->core);
+    /* Periodic UI-thread poll: never stall LVGL behind the pre-render batch. */
+    bool deferred = false;
+    ikb_err_t err = ibr_core_poll_providers_deferrable(sh->core, &deferred);
     if (err != IKB_OK) {
         return err;
     }

@@ -152,6 +152,11 @@ uint16_t  ibr_core_reader_footnotes(const ibr_core_t *core,
                                     uint16_t max_notes);
 const rd_session_t *ibr_core_reader_session(const ibr_core_t *core);
 void      ibr_core_quiesce_prerender(ibr_core_t *core);
+/* Same as ibr_core_poll_providers(), but returns immediately with
+ * *out_deferred = true (and IKB_OK) while a background page pre-render batch
+ * is still running, instead of blocking the caller until it finishes. Intended
+ * for periodic UI-thread polling; call again on the next tick. */
+ikb_err_t ibr_core_poll_providers_deferrable(ibr_core_t *core, bool *out_deferred);
 void      ibr_core_get_stats(const ibr_core_t *core, ibr_core_stats_t *out_stats);
 
 #ifdef __cplusplus
