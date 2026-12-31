@@ -275,6 +275,7 @@ static bool     s_last_fs      = false;
 static bool     s_last_sb      = true;
 static uint32_t s_refresh_calls = 0u;
 static uint32_t s_prefs_saved   = 0u;
+static uint32_t s_haptic_attach = 0u;
 
 static void on_chrome(void *ctx, bool fs, bool sb) {
     (void)ctx;
@@ -289,6 +290,32 @@ static void on_refresh(void *ctx, ibr_waveform_t w) {
 static void on_prefs(void *ctx, const ibr_reader_prefs_t *p) {
     (void)ctx; (void)p;
     s_prefs_saved++;
+}
+static void on_haptic(void *ctx, lv_obj_t *obj) {
+    (void)ctx;
+    assert(obj != NULL);
+    s_haptic_attach++;
+}
+
+static lv_obj_t *find_clickable_with_label(lv_obj_t *root, const char *needle) {
+    if (root == NULL || needle == NULL) return NULL;
+    uint32_t cnt = lv_obj_get_child_count(root);
+    for (uint32_t i = 0u; i < cnt; i++) {
+        lv_obj_t *ch = lv_obj_get_child(root, (int32_t)i);
+        if (lv_obj_check_type(ch, &lv_label_class)) {
+            const char *txt = lv_label_get_text(ch);
+            if (txt != NULL && strcmp(txt, needle) == 0) {
+                lv_obj_t *p = lv_obj_get_parent(ch);
+                while (p != NULL && !lv_obj_has_flag(p, LV_OBJ_FLAG_CLICKABLE)) {
+                    p = lv_obj_get_parent(p);
+                }
+                return p;
+            }
+        }
+        lv_obj_t *found = find_clickable_with_label(ch, needle);
+        if (found != NULL) return found;
+    }
+    return NULL;
 }
 
 static void test_prefs_conf_persistence(void) {
@@ -423,6 +450,7 @@ int main(void) {
     lcfg.show_own_header      = true;
     lcfg.on_chrome_visibility = on_chrome;
     lcfg.on_request_refresh   = on_refresh;
+    lcfg.on_attach_haptic     = on_haptic;
 
     ibr_lvgl_shell_t *shell = NULL;
     assert(ibr_lvgl_shell_create(&shell, &lcfg) == IKB_OK);
@@ -439,11 +467,23 @@ int main(void) {
     lv_refr_now(disp);
     assert(m->screen == MVIEW_CARD);
 
-    /* 3) Bookshelf List with covers & 2 pages (7 items, 5/page) */
+    /* 3) Bookshelf List with covers & 2 pages (7 items, 5/page) + Manage bottom sheet */
     assert(ibr_core_trigger_action(core, 201u) == IKB_OK);
     assert(ibr_lvgl_shell_sync(shell, true) == IKB_OK);
     lv_refr_now(disp);
     assert(ibr_core_list_page_count(core) == 2u);
+    assert(s_haptic_attach > 0u);
+
+    /* Tap "管理" -> opens full-width list action sheet; Back closes sheet without leaving shelf */
+    lv_obj_t *mgr_btn = find_clickable_with_label(scr, "管理");
+    assert(mgr_btn != NULL);
+    lv_obj_send_event(mgr_btn, LV_EVENT_CLICKED, NULL);
+    lv_refr_now(disp);
+    assert(find_clickable_with_label(scr, "刷新") != NULL);
+    assert(ibr_lvgl_shell_handle_back(shell));
+    lv_refr_now(disp);
+    assert(find_clickable_with_label(scr, "刷新") == NULL);
+
     assert(ibr_lvgl_shell_handle_key(shell, IBR_KEY_NEXT));
     assert(ibr_core_list_page(core) == 1u);
     lv_refr_now(disp);
@@ -484,12 +524,37 @@ int main(void) {
     assert(rd_session_get_page_info(ibr_core_reader_session(core), &pi) == IKB_OK);
     assert(pi.text_offset <= pos_before.text_offset && pos_before.text_offset < pi.text_end_offset);
 
-    /* 5) Toggle Reader Overlay Menu (shows status bar + bottom drawer) */
+    /* 5) Toggle Reader Overlay Menu -> cycle Progress / Typo / Typo-More / Actions tabs */
     ibr_lvgl_shell_toggle_menu(shell);
     assert(ibr_lvgl_shell_is_menu_open(shell));
     assert(ibr_lvgl_shell_sync(shell, true) == IKB_OK);
     lv_refr_now(disp);
     assert(s_last_fs && s_last_sb);
+
+    /* Switch to 排版 tab */
+    lv_obj_t *tab_typo = find_clickable_with_label(scr, "排版");
+    assert(tab_typo != NULL);
+    lv_obj_send_event(tab_typo, LV_EVENT_CLICKED, NULL);
+    lv_refr_now(disp);
+    assert(find_clickable_with_label(scr, "A+") != NULL);
+
+    /* Enter 更多排版与显示 sub-page, then Back returns to 排版 tab */
+    lv_obj_t *typo_more = find_clickable_with_label(scr, "更多排版与显示");
+    assert(typo_more != NULL);
+    lv_obj_send_event(typo_more, LV_EVENT_CLICKED, NULL);
+    lv_refr_now(disp);
+    assert(find_clickable_with_label(scr, "首行缩进") != NULL);
+    assert(ibr_lvgl_shell_handle_back(shell));
+    assert(ibr_lvgl_shell_is_menu_open(shell));
+    lv_refr_now(disp);
+    assert(find_clickable_with_label(scr, "A+") != NULL);
+
+    /* Switch to 更多 tab (provider book actions) */
+    lv_obj_t *tab_more = find_clickable_with_label(scr, "更多");
+    assert(tab_more != NULL);
+    lv_obj_send_event(tab_more, LV_EVENT_CLICKED, NULL);
+    lv_refr_now(disp);
+    assert(find_clickable_with_label(scr, "同步云端进度") != NULL);
 
     /* Back closes overlay first, second Back exits reader to shelf */
     assert(ibr_lvgl_shell_handle_back(shell));

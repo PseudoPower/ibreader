@@ -407,6 +407,91 @@ void ibr_lv_set_role(const ibr_lvgl_shell_t *sh, lv_obj_t *obj,
     }
 }
 
+void ibr_lv_attach_haptic(const ibr_lvgl_shell_t *sh, lv_obj_t *obj) {
+    if (sh != NULL && obj != NULL && sh->on_attach_haptic != NULL) {
+        sh->on_attach_haptic(sh->host_ctx, obj);
+    }
+}
+
+static void on_draw_chevron_cb(lv_event_t *e) {
+    const ibr_lvgl_shell_t *sh = (const ibr_lvgl_shell_t *)lv_event_get_user_data(e);
+    lv_obj_t *obj              = (lv_obj_t *)lv_event_get_current_target(e);
+    lv_layer_t *layer          = lv_event_get_layer(e);
+    if (sh == NULL || obj == NULL || layer == NULL) {
+        return;
+    }
+
+    uint32_t packed = (uint32_t)(uintptr_t)lv_obj_get_user_data(obj);
+    uint32_t dir    = packed & 0xFFu;
+    bool     inv    = (packed & 0x100u) != 0u;
+
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    int32_t cx = (a.x1 + a.x2) / 2;
+    int32_t cy = (a.y1 + a.y2) / 2;
+
+    lv_draw_line_dsc_t dsc;
+    lv_draw_line_dsc_init(&dsc);
+    dsc.color       = inv ? ibr_lv_bg(sh) : ibr_lv_fg(sh);
+    dsc.width       = ibr_lv_sx(sh, 4);
+    dsc.round_start = 1;
+    dsc.round_end   = 1;
+
+    if (dir == (uint32_t)IBR_LV_CHEVRON_DOWN) {
+        int32_t dx = ibr_lv_sx(sh, 13);
+        int32_t dy = ibr_lv_sy(sh, 7);
+        dsc.p1.x = (lv_value_precise_t)(cx - dx);
+        dsc.p1.y = (lv_value_precise_t)(cy - dy);
+        dsc.p2.x = (lv_value_precise_t)cx;
+        dsc.p2.y = (lv_value_precise_t)(cy + dy);
+        lv_draw_line(layer, &dsc);
+        dsc.p1.x = (lv_value_precise_t)cx;
+        dsc.p1.y = (lv_value_precise_t)(cy + dy);
+        dsc.p2.x = (lv_value_precise_t)(cx + dx);
+        dsc.p2.y = (lv_value_precise_t)(cy - dy);
+        lv_draw_line(layer, &dsc);
+    } else if (dir == (uint32_t)IBR_LV_CHEVRON_RIGHT) {
+        int32_t dx = ibr_lv_sx(sh, 6);
+        int32_t dy = ibr_lv_sy(sh, 11);
+        dsc.p1.x = (lv_value_precise_t)(cx - dx);
+        dsc.p1.y = (lv_value_precise_t)(cy - dy);
+        dsc.p2.x = (lv_value_precise_t)(cx + dx);
+        dsc.p2.y = (lv_value_precise_t)cy;
+        lv_draw_line(layer, &dsc);
+        dsc.p1.x = (lv_value_precise_t)(cx + dx);
+        dsc.p1.y = (lv_value_precise_t)cy;
+        dsc.p2.x = (lv_value_precise_t)(cx - dx);
+        dsc.p2.y = (lv_value_precise_t)(cy + dy);
+        lv_draw_line(layer, &dsc);
+    } else {
+        /* IBR_LV_CHEVRON_LEFT */
+        int32_t dx = ibr_lv_sx(sh, 7);
+        int32_t dy = ibr_lv_sy(sh, 13);
+        dsc.p1.x = (lv_value_precise_t)(cx + dx);
+        dsc.p1.y = (lv_value_precise_t)(cy - dy);
+        dsc.p2.x = (lv_value_precise_t)(cx - dx);
+        dsc.p2.y = (lv_value_precise_t)cy;
+        lv_draw_line(layer, &dsc);
+        dsc.p1.x = (lv_value_precise_t)(cx - dx);
+        dsc.p1.y = (lv_value_precise_t)cy;
+        dsc.p2.x = (lv_value_precise_t)(cx + dx);
+        dsc.p2.y = (lv_value_precise_t)(cy + dy);
+        lv_draw_line(layer, &dsc);
+    }
+}
+
+static lv_obj_t *make_chevron_glyph(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
+                                    ibr_lv_chevron_t dir, bool inverted,
+                                    int32_t x, int32_t y, int32_t w, int32_t h) {
+    lv_obj_t *g = ibr_lv_make_box(parent, x, y, w, h);
+    lv_obj_set_style_bg_opa(g, LV_OPA_TRANSP, 0);
+    lv_obj_clear_flag(g, LV_OBJ_FLAG_CLICKABLE);
+    uint32_t packed = (uint32_t)dir | (inverted ? 0x100u : 0u);
+    lv_obj_set_user_data(g, (void *)(uintptr_t)packed);
+    lv_obj_add_event_cb(g, on_draw_chevron_cb, LV_EVENT_DRAW_MAIN, (void *)(uintptr_t)sh);
+    return g;
+}
+
 lv_obj_t *ibr_lv_make_box(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h) {
     lv_obj_t *obj = lv_obj_create(parent);
     lv_obj_remove_style_all(obj);
@@ -502,26 +587,168 @@ lv_obj_t *ibr_lv_make_pill_btn(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(btn, ibr_lv_sx(sh, 2), 0);
     lv_obj_set_style_border_color(btn, fg, 0);
-    lv_obj_set_style_radius(btn, ibr_lv_sx(sh, 8), 0);
+    lv_obj_set_style_radius(btn, ibr_lv_sx(sh, 10), 0);
     lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+    {
+        int32_t min_hit = ibr_lv_sy(sh, 84);
+        int32_t ext = (h < min_hit) ? ((min_hit - h + 1) / 2) : 0;
+        int32_t min_ext = ibr_lv_sx(sh, 6);
+        if (ext < min_ext) ext = min_ext;
+        lv_obj_set_ext_click_area(btn, ext);
+    }
+    ibr_lv_attach_haptic(sh, btn);
     if (cb != NULL) {
         lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
     }
 
-    const lv_font_t *cf = ibr_lv_font_caption(sh);
+    const lv_font_t *bf = active ? ibr_lv_font_emphasis(sh) : ibr_lv_font_body(sh);
     lv_obj_t *lbl = lv_label_create(btn);
     lv_obj_remove_style_all(lbl);
     set_single_line_text(lbl, label);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_width(lbl, (w > 8) ? (w - 8) : w);
-    if (cf != NULL && cf->line_height > 0) {
-        lv_obj_set_height(lbl, (int32_t)cf->line_height);
+    lv_obj_set_width(lbl, (w > 12) ? (w - 12) : w);
+    if (bf != NULL && bf->line_height > 0) {
+        lv_obj_set_height(lbl, (int32_t)bf->line_height);
     }
-    lv_obj_set_style_text_font(lbl, cf, 0);
+    lv_obj_set_style_text_font(lbl, bf, 0);
     lv_obj_set_style_text_color(lbl, active ? bg : fg, 0);
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_clear_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_center(lbl);
     return btn;
+}
+
+lv_obj_t *ibr_lv_make_chevron_btn(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
+                                  ibr_lv_chevron_t dir, int32_t x, int32_t y,
+                                  int32_t w, int32_t h,
+                                  lv_event_cb_t cb, void *user_data) {
+    lv_obj_t *btn = ibr_lv_make_box(parent, x, y, w, h);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
+    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(btn, ibr_lv_sx(sh, 12));
+    ibr_lv_attach_haptic(sh, btn);
+    if (cb != NULL) {
+        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
+    }
+    int32_t gw = ibr_lv_sx(sh, 40);
+    int32_t gh = ibr_lv_sy(sh, 40);
+    (void)make_chevron_glyph(sh, btn, dir, false, (w - gw) / 2, (h - gh) / 2, gw, gh);
+    return btn;
+}
+
+lv_obj_t *ibr_lv_make_row_btn(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
+                              const char *title, const char *right_text,
+                              int32_t x, int32_t y, int32_t w, int32_t h,
+                              bool show_chevron, bool active, bool show_divider,
+                              lv_event_cb_t cb, void *user_data) {
+    lv_obj_t *row = ibr_lv_make_box(parent, x, y, w, h);
+    lv_color_t fg = ibr_lv_fg(sh);
+    lv_color_t bg = ibr_lv_bg(sh);
+    lv_obj_set_style_bg_color(row, active ? fg : bg, 0);
+    lv_obj_set_style_bg_opa(row, active ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    ibr_lv_attach_haptic(sh, row);
+    if (cb != NULL) {
+        lv_obj_add_event_cb(row, cb, LV_EVENT_CLICKED, user_data);
+    }
+
+    int32_t pad_h = ibr_lv_sx(sh, 24);
+    int32_t right_end = w - pad_h;
+    if (show_chevron) {
+        int32_t cw = ibr_lv_sx(sh, 28);
+        int32_t ch = ibr_lv_sy(sh, 32);
+        (void)make_chevron_glyph(sh, row, IBR_LV_CHEVRON_RIGHT, active,
+                                 right_end - cw, (h - ch) / 2, cw, ch);
+        right_end -= cw + ibr_lv_sx(sh, 8);
+    }
+
+    if (right_text != NULL && right_text[0] != '\0') {
+        const lv_font_t *rf = ibr_lv_font_caption(sh);
+        lv_point_t rsz;
+        rsz.x = 0;
+        rsz.y = 0;
+        lv_text_get_size(&rsz, right_text, rf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        int32_t rw = rsz.x + ibr_lv_sx(sh, 10);
+        if (rw > w / 3) rw = w / 3;
+        lv_obj_t *rl = ibr_lv_make_label(sh, row, right_text, rf, LV_TEXT_ALIGN_RIGHT, false);
+        lv_obj_set_style_text_color(rl, active ? bg : fg, 0);
+        lv_obj_set_width(rl, rw);
+        lv_obj_set_pos(rl, right_end - rw, (h - (int32_t)rf->line_height) / 2);
+        lv_obj_clear_flag(rl, LV_OBJ_FLAG_CLICKABLE);
+        right_end -= rw + ibr_lv_sx(sh, 12);
+    }
+
+    const lv_font_t *tf = active ? ibr_lv_font_emphasis(sh) : ibr_lv_font_body(sh);
+    lv_obj_t *tl = ibr_lv_make_label(sh, row, title, tf, LV_TEXT_ALIGN_LEFT, false);
+    lv_obj_set_style_text_color(tl, active ? bg : fg, 0);
+    int32_t tw = right_end - pad_h;
+    lv_obj_set_width(tl, (tw > 20) ? tw : 20);
+    lv_obj_set_pos(tl, pad_h, (h - (int32_t)tf->line_height) / 2);
+    lv_obj_clear_flag(tl, LV_OBJ_FLAG_CLICKABLE);
+
+    if (show_divider) {
+        ibr_lv_make_divider(sh, row, pad_h, h - 1, (w > 2 * pad_h) ? (w - 2 * pad_h) : w);
+    }
+    return row;
+}
+
+lv_obj_t *ibr_lv_make_switch_row(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
+                                 const char *title, int32_t x, int32_t y,
+                                 int32_t w, int32_t h, bool is_on,
+                                 bool show_divider,
+                                 lv_event_cb_t cb, void *user_data) {
+    lv_obj_t *row = ibr_lv_make_box(parent, x, y, w, h);
+    lv_color_t fg = ibr_lv_fg(sh);
+    lv_color_t bg = ibr_lv_bg(sh);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    ibr_lv_attach_haptic(sh, row);
+    if (cb != NULL) {
+        lv_obj_add_event_cb(row, cb, LV_EVENT_CLICKED, user_data);
+    }
+
+    int32_t pad_h   = ibr_lv_sx(sh, 24);
+    int32_t track_w = ibr_lv_sx(sh, 74);
+    int32_t track_h = ibr_lv_sy(sh, 40);
+    int32_t track_x = w - pad_h - track_w;
+    int32_t track_y = (h - track_h) / 2;
+
+    lv_obj_t *track = ibr_lv_make_box(row, track_x, track_y, track_w, track_h);
+    lv_obj_set_style_radius(track, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(track, ibr_lv_sx(sh, 3), 0);
+    lv_obj_set_style_border_color(track, fg, 0);
+    lv_obj_set_style_bg_color(track, is_on ? fg : bg, 0);
+    lv_obj_set_style_bg_opa(track, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(track, LV_OBJ_FLAG_CLICKABLE);
+
+    int32_t knob_d = ibr_lv_sy(sh, 26);
+    int32_t knob_x = is_on ? (track_w - knob_d - ibr_lv_sx(sh, 6)) : ibr_lv_sx(sh, 6);
+    lv_obj_t *knob = ibr_lv_make_box(track, knob_x, (track_h - knob_d) / 2, knob_d, knob_d);
+    lv_obj_set_style_radius(knob, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(knob, is_on ? bg : fg, 0);
+    lv_obj_set_style_bg_opa(knob, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(knob, LV_OBJ_FLAG_CLICKABLE);
+
+    const lv_font_t *sf = ibr_lv_font_caption(sh);
+    int32_t sw = ibr_lv_sx(sh, 54);
+    int32_t sx = track_x - sw - ibr_lv_sx(sh, 10);
+    lv_obj_t *sl = ibr_lv_make_label(sh, row, is_on ? "已开" : "已关", sf,
+                                     LV_TEXT_ALIGN_RIGHT, false);
+    lv_obj_set_width(sl, sw);
+    lv_obj_set_pos(sl, sx, (h - (int32_t)sf->line_height) / 2);
+    lv_obj_clear_flag(sl, LV_OBJ_FLAG_CLICKABLE);
+
+    const lv_font_t *tf = ibr_lv_font_body(sh);
+    lv_obj_t *tl = ibr_lv_make_label(sh, row, title, tf, LV_TEXT_ALIGN_LEFT, false);
+    int32_t tw = sx - pad_h - ibr_lv_sx(sh, 8);
+    lv_obj_set_width(tl, (tw > 20) ? tw : 20);
+    lv_obj_set_pos(tl, pad_h, (h - (int32_t)tf->line_height) / 2);
+    lv_obj_clear_flag(tl, LV_OBJ_FLAG_CLICKABLE);
+
+    if (show_divider) {
+        ibr_lv_make_divider(sh, row, pad_h, h - 1, (w > 2 * pad_h) ? (w - 2 * pad_h) : w);
+    }
+    return row;
 }
 
 void ibr_lv_make_divider(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
@@ -529,4 +756,5 @@ void ibr_lv_make_divider(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
     lv_obj_t *line = ibr_lv_make_box(parent, x, y, w, 1);
     lv_obj_set_style_bg_color(line, ibr_lv_fg(sh), 0);
     lv_obj_set_style_bg_opa(line, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(line, LV_OBJ_FLAG_CLICKABLE);
 }

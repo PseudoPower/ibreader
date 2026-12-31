@@ -61,6 +61,7 @@ typedef struct {
     const char *(*get_font_summary)(void *ctx, char *buf, size_t cap);
     bool        (*on_reader_tap)(void *ctx, int16_t x, int16_t y, uint16_t w, uint16_t h);
     void         *host_ctx;
+    void        (*on_attach_haptic)(void *ctx, lv_obj_t *obj);
 } ibr_lvgl_cfg_t;
 
 void      ibr_lvgl_cfg_default(ibr_lvgl_cfg_t *out_cfg);

@@ -16,10 +16,18 @@
 
 typedef enum {
     IBR_LV_OVERLAY_NONE      = 0,
-    IBR_LV_OVERLAY_SETTINGS  = 1,
-    IBR_LV_OVERLAY_ACTIONS   = 2,
-    IBR_LV_OVERLAY_FOOTNOTES = 3
+    IBR_LV_OVERLAY_PROGRESS  = 1,
+    IBR_LV_OVERLAY_TYPO      = 2,
+    IBR_LV_OVERLAY_TYPO_MORE = 3,
+    IBR_LV_OVERLAY_ACTIONS   = 4,
+    IBR_LV_OVERLAY_FOOTNOTES = 5
 } ibr_lv_overlay_t;
+
+typedef enum {
+    IBR_LV_CHEVRON_LEFT  = 0,
+    IBR_LV_CHEVRON_DOWN  = 1,
+    IBR_LV_CHEVRON_RIGHT = 2
+} ibr_lv_chevron_t;
 
 typedef struct {
     uint8_t       *buf;
@@ -51,6 +59,7 @@ struct ibr_lvgl_shell_s {
     bool        (*on_open_font_picker)(void *ctx);
     const char *(*get_font_summary)(void *ctx, char *buf, size_t cap);
     bool        (*on_reader_tap)(void *ctx, int16_t x, int16_t y, uint16_t w, uint16_t h);
+    void        (*on_attach_haptic)(void *ctx, lv_obj_t *obj);
     void         *host_ctx;
 
     /* Owned LVGL pixel buffers (PSRAM via pal.large_alloc) */
@@ -63,6 +72,7 @@ struct ibr_lvgl_shell_s {
 
     /* Active UI state */
     ibr_lv_overlay_t overlay;
+    bool             list_menu_open;
     uint16_t         fn_index;
     bool             last_fullscreen;
     bool             last_status_bar;
@@ -74,7 +84,6 @@ struct ibr_lvgl_shell_s {
     rd_page_info_t     scratch_pinfo;
     ibr_reader_prefs_t scratch_prefs;
     rd_page_footnote_t scratch_notes[IBR_LVGL_MAX_NOTES];
-    int32_t            scratch_tb_w[IBR_LVGL_MAX_TB_BTNS];
     char               fmt_a[160];
     char               fmt_b[160];
     char               fmt_c[96];
@@ -125,10 +134,25 @@ lv_obj_t *ibr_lv_make_pill_btn(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
                                const char *label, int32_t x, int32_t y,
                                int32_t w, int32_t h, bool active,
                                lv_event_cb_t cb, void *user_data);
+lv_obj_t *ibr_lv_make_chevron_btn(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
+                                  ibr_lv_chevron_t dir, int32_t x, int32_t y,
+                                  int32_t w, int32_t h,
+                                  lv_event_cb_t cb, void *user_data);
+lv_obj_t *ibr_lv_make_row_btn(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
+                              const char *title, const char *right_text,
+                              int32_t x, int32_t y, int32_t w, int32_t h,
+                              bool show_chevron, bool active, bool show_divider,
+                              lv_event_cb_t cb, void *user_data);
+lv_obj_t *ibr_lv_make_switch_row(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
+                                 const char *title, int32_t x, int32_t y,
+                                 int32_t w, int32_t h, bool is_on,
+                                 bool show_divider,
+                                 lv_event_cb_t cb, void *user_data);
 void      ibr_lv_make_divider(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
                               int32_t x, int32_t y, int32_t w);
 void      ibr_lv_set_role(const ibr_lvgl_shell_t *sh, lv_obj_t *obj,
                           ibr_lvgl_content_role_t role);
+void      ibr_lv_attach_haptic(const ibr_lvgl_shell_t *sh, lv_obj_t *obj);
 
 /* View builders (ibr_lvgl_views.c) */
 void ibr_lv_render_list_view(ibr_lvgl_shell_t *sh);

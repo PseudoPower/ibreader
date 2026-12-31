@@ -74,6 +74,7 @@ ikb_err_t ibr_lvgl_shell_create(ibr_lvgl_shell_t **out_shell, const ibr_lvgl_cfg
     sh->on_open_font_picker  = cfg->on_open_font_picker;
     sh->get_font_summary     = cfg->get_font_summary;
     sh->on_reader_tap        = cfg->on_reader_tap;
+    sh->on_attach_haptic     = cfg->on_attach_haptic;
     sh->host_ctx             = cfg->host_ctx;
     sh->page_dirty           = true;
 
@@ -107,7 +108,7 @@ ikb_err_t ibr_lvgl_shell_create(ibr_lvgl_shell_t **out_shell, const ibr_lvgl_cfg
     /* Pre-configure reader viewport before the first book opens so rd_session_open()
      * lays out the chapter once with the exact fullscreen + footer reserve geometry. */
     ibr_core_get_reader_prefs(sh->core, &sh->scratch_prefs);
-    uint16_t init_reserve = sh->scratch_prefs.show_footer ? (uint16_t)ibr_lv_sy(sh, 44) : 0u;
+    uint16_t init_reserve = sh->scratch_prefs.show_footer ? (uint16_t)ibr_lv_sy(sh, 50) : 0u;
     (void)ibr_core_set_reader_viewport(sh->core, sh->disp_w, sh->disp_h, init_reserve);
 
     *out_shell = sh;
@@ -172,6 +173,9 @@ ikb_err_t ibr_lvgl_shell_sync(ibr_lvgl_shell_t *sh, bool force) {
     if (!now_reader) {
         sh->overlay = IBR_LV_OVERLAY_NONE;
     }
+    if (view == NULL || view->kind != IBR_VIEW_LIST) {
+        sh->list_menu_open = false;
+    }
     if (now_reader && !was_reader) {
         sh->page_dirty = true;
     }
@@ -233,12 +237,22 @@ bool ibr_lvgl_shell_handle_back(ibr_lvgl_shell_t *sh) {
     if (sh == NULL || ibr_core_is_suspended(sh->core)) {
         return false;
     }
-    if (sh->overlay == IBR_LV_OVERLAY_ACTIONS || sh->overlay == IBR_LV_OVERLAY_FOOTNOTES) {
-        sh->overlay = IBR_LV_OVERLAY_SETTINGS;
+    if (sh->list_menu_open) {
+        sh->list_menu_open = false;
         ibr_lv_request_sync(sh, false);
         return true;
     }
-    if (sh->overlay == IBR_LV_OVERLAY_SETTINGS) {
+    if (sh->overlay == IBR_LV_OVERLAY_TYPO_MORE) {
+        sh->overlay = IBR_LV_OVERLAY_TYPO;
+        ibr_lv_request_sync(sh, false);
+        return true;
+    }
+    if (sh->overlay == IBR_LV_OVERLAY_FOOTNOTES) {
+        sh->overlay = IBR_LV_OVERLAY_PROGRESS;
+        ibr_lv_request_sync(sh, false);
+        return true;
+    }
+    if (sh->overlay != IBR_LV_OVERLAY_NONE) {
         sh->overlay = IBR_LV_OVERLAY_NONE;
         ibr_lv_request_sync(sh, false);
         return true;
@@ -315,16 +329,20 @@ void ibr_lvgl_shell_toggle_menu(ibr_lvgl_shell_t *sh) {
         return;
     }
     sh->overlay = (sh->overlay == IBR_LV_OVERLAY_NONE)
-                ? IBR_LV_OVERLAY_SETTINGS
+                ? IBR_LV_OVERLAY_PROGRESS
                 : IBR_LV_OVERLAY_NONE;
     ibr_lv_request_sync(sh, false);
 }
 
 void ibr_lvgl_shell_close_overlays(ibr_lvgl_shell_t *sh) {
-    if (sh == NULL || sh->overlay == IBR_LV_OVERLAY_NONE) {
+    if (sh == NULL) {
         return;
     }
-    sh->overlay = IBR_LV_OVERLAY_NONE;
+    if (sh->overlay == IBR_LV_OVERLAY_NONE && !sh->list_menu_open) {
+        return;
+    }
+    sh->overlay        = IBR_LV_OVERLAY_NONE;
+    sh->list_menu_open = false;
     ibr_lv_request_sync(sh, false);
 }
 
@@ -362,8 +380,8 @@ ibr_core_t *ibr_lvgl_shell_core(const ibr_lvgl_shell_t *sh) {
 }
 
 bool ibr_lvgl_shell_is_menu_open(const ibr_lvgl_shell_t *sh) {
-    return (sh != NULL) && (sh->overlay == IBR_LV_OVERLAY_SETTINGS
-                            || sh->overlay == IBR_LV_OVERLAY_ACTIONS);
+    return (sh != NULL) && (sh->overlay != IBR_LV_OVERLAY_NONE
+                            && sh->overlay != IBR_LV_OVERLAY_FOOTNOTES);
 }
 
 bool ibr_lvgl_shell_is_footnotes_open(const ibr_lvgl_shell_t *sh) {
