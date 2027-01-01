@@ -62,3 +62,9 @@ ctest --test-dir build-asan --output-on-failure
 # 无头渲染单页并打印 open / read / layout / img / raster 微秒级耗时
 ./build/ibreader-render book.ikb --chapter 0 --page 0 --width 684 --height 1216 --fmt i4 --out page0.png
 ```
+
+---
+
+## 许可证
+
+本仓库以 [MIT 许可证](LICENSE) 发布。`third_party/` 中的代码沿用各自文件里的许可证。
