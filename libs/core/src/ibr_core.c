@@ -80,15 +80,17 @@ struct ibr_core_s {
     uint32_t                layout_epoch;
     uint64_t                last_turn_us;
     uint32_t                prefetched_for_chapter;
+    uint8_t                 prefetch_stage;
     ibr_reader_prefs_t      prefs;
     void                  (*on_prefs_changed)(void *ctx, const ibr_reader_prefs_t *prefs);
     void                   *prefs_ctx;
     uint16_t                full_refresh_interval;
     uint16_t                ui_fast_streak;
 
-    /* Background -1 / +1 / +2 page framebuffer pre-render pool */
+    /* Background -1 / +1 / +2 / next-chapter page framebuffer pre-render pool */
     bool                    enable_prerender;
     bool                    prerender_busy;
+    bool                    prerender_warm_next;
     ibr_core_prerender_slot_t prerender[IBR_CORE_PRERENDER_SLOTS];
 
     /* Lifecycle & telemetry counters */
@@ -176,6 +178,7 @@ static void core_cancel_prerender(ibr_core_t *c) {
     }
     atomic_store_explicit(&c->prerender_cancel, true, memory_order_release);
     core_quiesce_prerender(c);
+    c->prerender_warm_next = false;
     for (uint32_t i = 0u; i < IBR_CORE_PRERENDER_SLOTS; i++) {
         c->prerender[i].queued = false; /* dropped slots stay invalid */
     }
@@ -195,9 +198,20 @@ static void core_quiesce_all_tasks(ibr_core_t *c) {
 }
 
 static void core_invalidate_prerender(ibr_core_t *c) {
+    c->prerender_warm_next = false;
     for (uint32_t i = 0u; i < IBR_CORE_PRERENDER_SLOTS; i++) {
         c->prerender[i].valid  = false;
         c->prerender[i].queued = false;
+    }
+}
+
+static void core_invalidate_prerender_except_chapter(ibr_core_t *c, uint32_t keep_ch) {
+    c->prerender_warm_next = false;
+    for (uint32_t i = 0u; i < IBR_CORE_PRERENDER_SLOTS; i++) {
+        c->prerender[i].queued = false;
+        if (!c->prerender[i].valid || c->prerender[i].chapter_index != keep_ch) {
+            c->prerender[i].valid = false;
+        }
     }
 }
 
@@ -305,7 +319,7 @@ static void core_build_layout_cfg(const ibr_core_t *c, rd_layout_cfg_t *out) {
 }
 
 /* -------------------------------------------------------------------------
- * Background -1 / +1 / +2 Page Framebuffer Pre-Render Pool
+ * Background -1 / +1 / +2 & Next-Chapter Page Pre-Render Pool
  * ------------------------------------------------------------------------- */
 static void core_prerender_worker_fn(void *arg) {
     ibr_core_t *c = (ibr_core_t *)arg;
@@ -314,13 +328,63 @@ static void core_prerender_worker_fn(void *arg) {
     }
     if (!c->in_reader || !c->session.active
         || c->session.cur.missing || c->suspended) {
+        c->prerender_warm_next = false;
+        for (uint32_t i = 0u; i < IBR_CORE_PRERENDER_SLOTS; i++) {
+            c->prerender[i].queued = false;
+        }
         atomic_store_explicit(&c->prerender_running, false, memory_order_release);
         return;
     }
     const rd_image_decoder_t *dec = c->session.has_image_decoder
                                   ? &c->session.image_decoder
                                   : NULL;
+    uint32_t cur_ch = c->session.cur.chapter_index;
 
+    /* Pass 1: raster current-chapter pages first so intra-chapter turns are never delayed. */
+    for (uint32_t i = 0u; i < IBR_CORE_PRERENDER_SLOTS; i++) {
+        ibr_core_prerender_slot_t *sl = &c->prerender[i];
+        if (!sl->allocated || !sl->queued || sl->chapter_index != cur_ch) {
+            continue;
+        }
+        sl->queued = false;
+        if (atomic_load_explicit(&c->prerender_cancel, memory_order_acquire)) {
+            sl->valid = false;
+            continue;
+        }
+        if (sl->doc_gen != c->active_doc_gen
+            || sl->layout_epoch != c->layout_epoch
+            || sl->page_index >= c->session.cur.layout.page_count) {
+            sl->valid = false;
+            continue;
+        }
+        uint32_t img_us = 0u;
+        ikb_err_t err = rd_raster_page(&c->session.cur.layout,
+                                       sl->page_index,
+                                       &c->session.cur.reader,
+                                       &c->session.font,
+                                       dec,
+                                       &c->session.image_cache,
+                                       &c->session.scratch_alloc,
+                                       &sl->fb,
+                                       &img_us,
+                                       c->session.clock_fn,
+                                       c->session.clock_ctx);
+        sl->valid = (err == IKB_OK);
+        if (sl->valid) {
+            (void)atomic_fetch_add_explicit(&c->prerender_jobs_done, 1u,
+                                            memory_order_relaxed);
+        }
+    }
+
+    /* Pass 2: warm already-cached next chapter layout into session.next_cache. */
+    bool warm_next = c->prerender_warm_next;
+    c->prerender_warm_next = false;
+    if (warm_next && !atomic_load_explicit(&c->prerender_cancel, memory_order_acquire)) {
+        (void)rd_session_warm_next_chapter(&c->session);
+    }
+
+    /* Pass 3: raster queued next-chapter entry page (page 0) using NULL image_cache
+     * so current chapter's decoded image LRU cache is never disturbed. */
     for (uint32_t i = 0u; i < IBR_CORE_PRERENDER_SLOTS; i++) {
         ibr_core_prerender_slot_t *sl = &c->prerender[i];
         if (!sl->allocated || !sl->queued) {
@@ -333,18 +397,21 @@ static void core_prerender_worker_fn(void *arg) {
         }
         if (sl->doc_gen != c->active_doc_gen
             || sl->layout_epoch != c->layout_epoch
-            || sl->chapter_index != c->session.cur.chapter_index
-            || sl->page_index >= c->session.cur.layout.page_count) {
+            || sl->chapter_index != cur_ch + 1u
+            || !c->session.next_cache.valid
+            || c->session.next_cache.missing
+            || c->session.next_cache.chapter_index != sl->chapter_index
+            || sl->page_index >= c->session.next_cache.layout.page_count) {
             sl->valid = false;
             continue;
         }
         uint32_t img_us = 0u;
-        ikb_err_t err = rd_raster_page(&c->session.cur.layout,
+        ikb_err_t err = rd_raster_page(&c->session.next_cache.layout,
                                        sl->page_index,
-                                       &c->session.cur.reader,
+                                       &c->session.next_cache.reader,
                                        &c->session.font,
                                        dec,
-                                       &c->session.image_cache,
+                                       NULL,
                                        &c->session.scratch_alloc,
                                        &sl->fb,
                                        &img_us,
@@ -385,27 +452,81 @@ static void core_schedule_prerender(ibr_core_t *c) {
         || c->work_fb.pixels == NULL) {
         return;
     }
+    if (atomic_load_explicit(&c->prerender_running, memory_order_acquire)) {
+        return;
+    }
 
     uint32_t pcnt = c->session.cur.layout.page_count;
     uint32_t cur  = c->session.cur_page;
     uint32_t ch   = c->session.cur.chapter_index;
-    if (pcnt <= 1u) {
+    if (pcnt == 0u) {
         return;
     }
 
-    uint32_t targets[3];
+    uint32_t target_ch[IBR_CORE_PRERENDER_SLOTS];
+    uint32_t target_pg[IBR_CORE_PRERENDER_SLOTS];
     uint32_t tcnt = 0u;
-    if (cur + 1u < pcnt) targets[tcnt++] = cur + 1u;
-    if (cur + 2u < pcnt) targets[tcnt++] = cur + 2u;
-    if (cur > 0u)        targets[tcnt++] = cur - 1u;
-    if (tcnt == 0u) {
+    bool want_warm_next = false;
+
+    if (cur + 1u < pcnt) {
+        target_ch[tcnt] = ch;
+        target_pg[tcnt] = cur + 1u;
+        tcnt++;
+    }
+    if (cur + 2u < pcnt) {
+        target_ch[tcnt] = ch;
+        target_pg[tcnt] = cur + 2u;
+        tcnt++;
+    }
+    if (c->prefs.prefetch_next
+        && ch + 1u < c->session.chapter_count
+        && (pcnt <= 2u || cur + 2u >= pcnt)) {
+        bool next_local = false;
+        if (c->session.next_cache.valid && !c->session.next_cache.missing
+            && c->session.next_cache.chapter_index == ch + 1u) {
+            next_local = true;
+        } else if (c->session.source.chapter_meta != NULL) {
+            rd_chapter_meta_t nmeta;
+            if (c->session.source.chapter_meta(c->session.source.ctx, ch + 1u, &nmeta) == IKB_OK
+                && !nmeta.missing) {
+                next_local = true;
+            }
+        }
+        if (next_local) {
+            bool headroom_ok = true;
+            if (c->pal.large_free_bytes != NULL) {
+                size_t free_b = c->pal.large_free_bytes(c->pal.mem_ctx);
+                if (free_b < c->work_fb_bytes + IBR_CORE_PRERENDER_MIN_HEADROOM) {
+                    headroom_ok = false;
+                }
+            }
+            if (headroom_ok) {
+                if (!c->session.next_cache.valid || c->session.next_cache.missing
+                    || c->session.next_cache.chapter_index != ch + 1u) {
+                    want_warm_next = true;
+                }
+                if (tcnt < IBR_CORE_PRERENDER_SLOTS) {
+                    target_ch[tcnt] = ch + 1u;
+                    target_pg[tcnt] = 0u;
+                    tcnt++;
+                }
+            }
+        }
+    }
+    if (cur > 0u && tcnt < IBR_CORE_PRERENDER_SLOTS) {
+        target_ch[tcnt] = ch;
+        target_pg[tcnt] = cur - 1u;
+        tcnt++;
+    }
+    if (tcnt == 0u && !want_warm_next) {
         return;
     }
 
     bool any_queued = false;
     for (uint32_t t = 0u; t < tcnt; t++) {
-        uint32_t want_p = targets[t];
-        if (core_find_prerender_hit(c, ch, want_p) != NULL) {
+        uint32_t want_c = target_ch[t];
+        uint32_t want_p = target_pg[t];
+        if (core_find_prerender_hit(c, want_c, want_p) != NULL) {
             continue;
         }
 
@@ -424,8 +545,8 @@ static void core_schedule_prerender(ibr_core_t *c) {
                 for (uint32_t k = 0u; k < tcnt; k++) {
                     if (sl->valid && sl->doc_gen == c->active_doc_gen
                         && sl->layout_epoch == c->layout_epoch
-                        && sl->chapter_index == ch
-                        && sl->page_index == targets[k]) {
+                        && sl->chapter_index == target_ch[k]
+                        && sl->page_index == target_pg[k]) {
                         keep = true;
                         break;
                     }
@@ -473,19 +594,21 @@ static void core_schedule_prerender(ibr_core_t *c) {
         sl->queued        = true;
         sl->doc_gen       = c->active_doc_gen;
         sl->layout_epoch  = c->layout_epoch;
-        sl->chapter_index = ch;
+        sl->chapter_index = want_c;
         sl->page_index    = want_p;
         sl->fmt           = c->work_fb.fmt;
         any_queued        = true;
     }
 
-    if (any_queued) {
-        c->prerender_busy = true;
+    if (any_queued || want_warm_next) {
+        c->prerender_warm_next = want_warm_next;
+        c->prerender_busy      = true;
         atomic_store_explicit(&c->prerender_running, true, memory_order_release);
         if (c->pal.task.submit_prerender(c->pal.task.ctx,
                                          core_prerender_worker_fn, c) != IKB_OK) {
             atomic_store_explicit(&c->prerender_running, false, memory_order_release);
-            c->prerender_busy = false;
+            c->prerender_busy      = false;
+            c->prerender_warm_next = false;
             for (uint32_t i = 0u; i < IBR_CORE_PRERENDER_SLOTS; i++) {
                 c->prerender[i].queued = false;
             }
@@ -501,6 +624,32 @@ static void on_session_missing_chapter(void *ctx, uint32_t chapter_index,
     ibr_core_t *c = (ibr_core_t *)ctx;
     if (c != NULL && c->has_doc_hooks && c->doc_hooks.on_missing_chapter != NULL) {
         c->doc_hooks.on_missing_chapter(c->doc_ctx, chapter_index, chapter_uid);
+    }
+}
+
+static void core_maybe_prefetch_next(ibr_core_t *c) {
+    if (!c->prefs.prefetch_next || !c->has_doc_hooks
+        || c->doc_hooks.on_prefetch_next == NULL
+        || !c->in_reader || !c->session.active
+        || !c->session.cur.valid || c->session.cur.missing) {
+        return;
+    }
+    uint32_t cur_ch = c->session.cur.chapter_index;
+    if (cur_ch + 1u >= c->session.chapter_count) {
+        return;
+    }
+    uint32_t pcnt      = c->session.cur.layout.page_count;
+    bool     near_end  = (pcnt <= 2u || c->session.cur_page + 2u >= pcnt);
+    uint8_t  want_stg  = near_end ? 2u : 1u;
+    if (c->prefetched_for_chapter != cur_ch) {
+        c->prefetch_stage = 0u;
+    }
+    if (c->prefetch_stage < want_stg) {
+        c->prefetched_for_chapter = cur_ch;
+        c->prefetch_stage         = want_stg;
+        uint32_t next_idx = cur_ch + 1u;
+        uint32_t next_uid = c->session.chapter_uids[next_idx];
+        c->doc_hooks.on_prefetch_next(c->doc_ctx, next_idx, next_uid);
     }
 }
 
@@ -537,18 +686,7 @@ static void core_notify_reading_state(ibr_core_t *c, bool chapter_just_opened) {
         }
     }
 
-    if (c->prefs.prefetch_next && c->has_doc_hooks && c->doc_hooks.on_prefetch_next != NULL) {
-        uint32_t cur_ch = c->session.cur.chapter_index;
-        uint32_t pcnt   = c->session.cur.layout.page_count;
-        if (cur_ch + 1u < c->session.chapter_count
-            && c->prefetched_for_chapter != cur_ch
-            && (pcnt <= 2u || c->session.cur_page + 2u >= pcnt)) {
-            c->prefetched_for_chapter = cur_ch;
-            uint32_t next_idx = cur_ch + 1u;
-            uint32_t next_uid = c->session.chapter_uids[next_idx];
-            c->doc_hooks.on_prefetch_next(c->doc_ctx, next_idx, next_uid);
-        }
-    }
+    core_maybe_prefetch_next(c);
 }
 
 static void core_close_active_reader(ibr_core_t *c) {
@@ -592,6 +730,7 @@ static ikb_err_t core_open_reader_from_view(ibr_core_t *c) {
     c->doc_source_ctx         = rdoc->source.ctx;
     c->has_doc_hooks          = (rdoc->hooks != NULL);
     c->prefetched_for_chapter = UINT32_MAX;
+    c->prefetch_stage         = 0u;
     c->last_turn_us           = core_now_us(c);
     c->last_reload_err        = IKB_OK;
 
@@ -891,6 +1030,7 @@ static ikb_err_t handle_chapter_notification(ibr_core_t *c, uint64_t doc_gen,
             c->chapter_reloads_ok++;
             c->layout_epoch++;
             c->prefetched_for_chapter = UINT32_MAX;
+            c->prefetch_stage         = 0u;
             core_invalidate_prerender(c);
             core_notify_reading_state(c, true);
             c->needs_redraw = true;
@@ -902,6 +1042,23 @@ static ikb_err_t handle_chapter_notification(ibr_core_t *c, uint64_t doc_gen,
     }
 
     drop_adjacent_cached_slot_by_uid(&c->session, chapter_uid);
+    for (uint32_t i = 0u; i < IBR_CORE_PRERENDER_SLOTS; i++) {
+        uint32_t slot_ch = c->prerender[i].chapter_index;
+        if (c->prerender[i].valid
+            && slot_ch < c->session.chapter_count
+            && c->session.chapter_uids[slot_ch] == chapter_uid) {
+            c->prerender[i].valid = false;
+        }
+    }
+    if (!override_anchor && c->prefs.prefetch_next && c->enable_prerender
+        && c->session.cur.valid && !c->session.cur.missing
+        && c->session.cur.chapter_index + 1u < c->session.chapter_count
+        && c->session.chapter_uids[c->session.cur.chapter_index + 1u] == chapter_uid) {
+        uint32_t pcnt = c->session.cur.layout.page_count;
+        if (pcnt <= 2u || c->session.cur_page + 2u >= pcnt) {
+            core_schedule_prerender(c);
+        }
+    }
     return override_anchor ? IKB_ERR_ABORTED : IKB_OK;
 }
 
@@ -1644,10 +1801,12 @@ ikb_err_t ibr_core_resume(ibr_core_t *c) {
             return err;
         }
     }
-    c->suspended        = false;
-    c->last_turn_us     = core_now_us(c);
-    c->force_full_clean = true;
-    c->needs_redraw     = true;
+    c->suspended              = false;
+    c->last_turn_us           = core_now_us(c);
+    c->prefetched_for_chapter = UINT32_MAX;
+    c->prefetch_stage         = 0u;
+    c->force_full_clean       = true;
+    c->needs_redraw           = true;
     for (uint32_t i = 0u; i < c->provider_count; i++) {
         if (c->providers[i].prov != NULL && c->providers[i].prov->resume != NULL) {
             c->providers[i].prov->resume(c->providers[i].ctx);
@@ -1879,9 +2038,14 @@ ikb_err_t ibr_core_reader_next_page(ibr_core_t *c) {
     if (err == IKB_OK) {
         bool new_ch = (c->session.cur.chapter_index != prev_ch);
         if (new_ch) {
-            c->layout_epoch++;
             c->prefetched_for_chapter = UINT32_MAX;
-            core_invalidate_prerender(c);
+            c->prefetch_stage         = 0u;
+            if (c->session.cur.missing) {
+                c->layout_epoch++;
+                core_invalidate_prerender(c);
+            } else {
+                core_invalidate_prerender_except_chapter(c, c->session.cur.chapter_index);
+            }
         }
         core_notify_reading_state(c, new_ch);
         c->needs_redraw = true;
@@ -1899,9 +2063,14 @@ ikb_err_t ibr_core_reader_prev_page(ibr_core_t *c) {
     if (err == IKB_OK) {
         bool new_ch = (c->session.cur.chapter_index != prev_ch);
         if (new_ch) {
-            c->layout_epoch++;
             c->prefetched_for_chapter = UINT32_MAX;
-            core_invalidate_prerender(c);
+            c->prefetch_stage         = 0u;
+            if (c->session.cur.missing) {
+                c->layout_epoch++;
+                core_invalidate_prerender(c);
+            } else {
+                core_invalidate_prerender_except_chapter(c, c->session.cur.chapter_index);
+            }
         }
         core_notify_reading_state(c, new_ch);
         c->needs_redraw = true;
@@ -1920,9 +2089,14 @@ ikb_err_t ibr_core_reader_goto_chapter(ibr_core_t *c, uint32_t chapter_index,
     core_cancel_prerender(c);
     ikb_err_t err = rd_session_goto_chapter(&c->session, chapter_index, text_offset);
     if (err == IKB_OK) {
-        c->layout_epoch++;
         c->prefetched_for_chapter = UINT32_MAX;
-        core_invalidate_prerender(c);
+        c->prefetch_stage         = 0u;
+        if (c->session.cur.missing) {
+            c->layout_epoch++;
+            core_invalidate_prerender(c);
+        } else {
+            core_invalidate_prerender_except_chapter(c, c->session.cur.chapter_index);
+        }
         core_notify_reading_state(c, true);
         c->needs_redraw = true;
     }
@@ -2008,8 +2182,9 @@ ikb_err_t ibr_core_set_reader_prefs(ibr_core_t *c, const ibr_reader_prefs_t *pre
     bool render_changed = (next.antialias != c->prefs.antialias)
                        || (next.aa_strength != c->prefs.aa_strength)
                        || (next.show_footer != c->prefs.show_footer);
+    bool prev_prefetch = c->prefs.prefetch_next;
     bool any_changed = layout_changed || render_changed
-                    || (next.prefetch_next != c->prefs.prefetch_next);
+                    || (next.prefetch_next != prev_prefetch);
 
     c->prefs = next;
     if (any_changed) {
@@ -2024,15 +2199,20 @@ ikb_err_t ibr_core_set_reader_prefs(ibr_core_t *c, const ibr_reader_prefs_t *pre
         c->on_prefs_changed(c->prefs_ctx, &c->prefs);
     }
 
+    ikb_err_t err = IKB_OK;
     if (layout_changed) {
-        return core_apply_layout_if_reading(c);
-    }
-    if (render_changed) {
+        err = core_apply_layout_if_reading(c);
+    } else if (render_changed) {
         c->layout_epoch++;
         core_invalidate_prerender(c);
         c->needs_redraw = true;
     }
-    return IKB_OK;
+    if (err == IKB_OK && !prev_prefetch && c->prefs.prefetch_next) {
+        c->prefetched_for_chapter = UINT32_MAX;
+        c->prefetch_stage         = 0u;
+        core_maybe_prefetch_next(c);
+    }
+    return err;
 }
 
 ikb_err_t ibr_core_save_prefs(ibr_core_t *c) {

@@ -707,23 +707,37 @@ lv_obj_t *ibr_lv_make_switch_row(const ibr_lvgl_shell_t *sh, lv_obj_t *parent,
         lv_obj_add_event_cb(row, cb, LV_EVENT_CLICKED, user_data);
     }
 
-    int32_t pad_h   = ibr_lv_sx(sh, 24);
-    int32_t track_w = ibr_lv_sx(sh, 74);
-    int32_t track_h = ibr_lv_sy(sh, 40);
-    int32_t track_x = w - pad_h - track_w;
-    int32_t track_y = (h - track_h) / 2;
+    int32_t pad_h    = ibr_lv_sx(sh, 24);
+    int32_t track_w  = ibr_lv_sx(sh, 74);
+    int32_t track_h  = ibr_lv_sy(sh, 40);
+    int32_t border_w = ibr_lv_sx(sh, 3);
+    int32_t track_x  = w - pad_h - track_w;
+    int32_t track_y  = (h - track_h) / 2;
 
     lv_obj_t *track = ibr_lv_make_box(row, track_x, track_y, track_w, track_h);
     lv_obj_set_style_radius(track, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_border_width(track, ibr_lv_sx(sh, 3), 0);
+    lv_obj_set_style_border_width(track, border_w, 0);
     lv_obj_set_style_border_color(track, fg, 0);
     lv_obj_set_style_bg_color(track, is_on ? fg : bg, 0);
     lv_obj_set_style_bg_opa(track, LV_OPA_COVER, 0);
     lv_obj_clear_flag(track, LV_OBJ_FLAG_CLICKABLE);
 
-    int32_t knob_d = ibr_lv_sy(sh, 26);
-    int32_t knob_x = is_on ? (track_w - knob_d - ibr_lv_sx(sh, 6)) : ibr_lv_sx(sh, 6);
-    lv_obj_t *knob = ibr_lv_make_box(track, knob_x, (track_h - knob_d) / 2, knob_d, knob_d);
+    /* LVGL child coordinates are relative to track's content area (inset by border_w).
+     * Match knob diameter parity to inner_h so the dot sits strictly on the centerline
+     * with equal top, bottom, and endcap margins across all display scales. */
+    int32_t inner_w = track_w - 2 * border_w;
+    int32_t inner_h = track_h - 2 * border_w;
+    int32_t knob_d  = ibr_lv_sy(sh, 26);
+    if (knob_d > inner_h - 2) {
+        knob_d = (inner_h > 4) ? (inner_h - 2) : inner_h;
+    }
+    if (knob_d > 2 && ((inner_h - knob_d) & 1) != 0) {
+        knob_d--;
+    }
+    int32_t knob_pad = (inner_h > knob_d) ? ((inner_h - knob_d) / 2) : 0;
+    int32_t knob_x   = is_on ? (inner_w - knob_d - knob_pad) : knob_pad;
+    int32_t knob_y   = knob_pad;
+    lv_obj_t *knob   = ibr_lv_make_box(track, knob_x, knob_y, knob_d, knob_d);
     lv_obj_set_style_radius(knob, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(knob, is_on ? bg : fg, 0);
     lv_obj_set_style_bg_opa(knob, LV_OPA_COVER, 0);

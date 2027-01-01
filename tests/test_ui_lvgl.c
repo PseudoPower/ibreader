@@ -38,11 +38,19 @@ typedef struct {
     uint32_t           open_count;
     uint32_t           close_count;
     uint32_t           pos_changes;
+    uint32_t           prefetch_calls;
+    uint32_t           last_prefetch_idx;
+    uint32_t           last_prefetch_uid;
+    uint64_t           doc_gen;
     uint32_t           suspend_count;
     uint32_t           resume_count;
+    bool               ch1_missing;
     ikb_grow_io_t      ikc_grow;
+    ikb_grow_io_t      ikc_grow_1;
     ikb_mem_io_t       ikc_mem;
+    ikb_mem_io_t       ikc_mem_1;
     ikb_io_t           ikc_ro;
+    ikb_io_t           ikc_ro_1;
     uint32_t           text_len;
     rd_source_t        rd_src;
 } mock_ctx_t;
@@ -74,11 +82,18 @@ static ikb_err_t src_chapter_meta(void *raw, uint32_t idx, rd_chapter_meta_t *ou
     memset(out, 0, sizeof(*out));
     out->chapter_uid   = 100u + idx;
     out->text_raw_size = m->text_len;
+    out->missing       = (idx == 1u) ? m->ch1_missing : false;
     return IKB_OK;
 }
 static ikb_err_t src_open_chapter(void *raw, uint32_t idx, ikc_reader_t *out_reader) {
-    (void)idx;
     mock_ctx_t *m = (mock_ctx_t *)raw;
+    if (idx == 1u) {
+        if (m->ch1_missing) {
+            return IKB_ERR_NOT_FOUND;
+        }
+        ikb_mem_io_init_ro(&m->ikc_mem_1, m->ikc_grow_1.data, m->ikc_grow_1.size, &m->ikc_ro_1);
+        return ikc_open(out_reader, &m->ikc_ro_1, NULL);
+    }
     ikb_mem_io_init_ro(&m->ikc_mem, m->ikc_grow.data, m->ikc_grow.size, &m->ikc_ro);
     return ikc_open(out_reader, &m->ikc_ro, NULL);
 }
@@ -86,22 +101,29 @@ static void src_close_chapter(void *raw, uint32_t idx, ikc_reader_t *r) {
     (void)raw; (void)idx; (void)r;
 }
 
-static void hook_open(void *d, uint64_t g) { (void)g; ((mock_ctx_t *)d)->open_count++; }
+static void hook_open(void *d, uint64_t g) {
+    mock_ctx_t *m = (mock_ctx_t *)d;
+    m->open_count++;
+    m->doc_gen = g;
+}
 static void hook_pos(void *d, uint32_t c, rd_position_t p, uint32_t pi, uint32_t pc, uint32_t dt) {
     (void)c; (void)p; (void)pi; (void)pc; (void)dt;
     ((mock_ctx_t *)d)->pos_changes++;
 }
+static void hook_prefetch(void *d, uint32_t next_idx, uint32_t next_uid) {
+    mock_ctx_t *m = (mock_ctx_t *)d;
+    m->prefetch_calls++;
+    m->last_prefetch_idx = next_idx;
+    m->last_prefetch_uid = next_uid;
+}
 static void hook_close(void *d) { ((mock_ctx_t *)d)->close_count++; }
 
 static const ibr_doc_hooks_t k_hooks = {
-    hook_open, hook_pos, NULL, NULL, NULL, hook_close
+    hook_open, hook_pos, NULL, hook_prefetch, NULL, hook_close
 };
 
-static bool build_test_ikc(mock_ctx_t *m) {
-    const char *para = "Chapter One: Cross-Platform LVGL E-Ink Shell Test. "
-                       "The quick brown fox jumps over the lazy dog repeatedly to create "
-                       "enough lines for multi-page layout and anchor verification across "
-                       "font size, line gap, paragraph gap, and margin preset changes.";
+static bool build_test_ikc_one(ikb_grow_io_t *grow, uint32_t uid, const char *para,
+                               uint32_t *out_len) {
     size_t plen = strlen(para);
     size_t total = plen * 20u + 19u;
     char *txt = (char *)malloc(total + 1u);
@@ -115,10 +137,10 @@ static bool build_test_ikc(mock_ctx_t *m) {
     txt[pos] = '\0';
 
     ikb_io_t wio;
-    ikb_grow_io_init(&m->ikc_grow, true, &wio);
+    ikb_grow_io_init(grow, true, &wio);
     ikc_build_meta_t meta;
     memset(&meta, 0, sizeof(meta));
-    meta.chapter_uid   = 100u;
+    meta.chapter_uid   = uid;
     meta.text_codec    = (uint8_t)IKB_CODEC_RAW;
     meta.compute_utf16 = true;
     meta.text          = txt;
@@ -129,9 +151,20 @@ static bool build_test_ikc(mock_ctx_t *m) {
         fprintf(stderr, "ikc_write failed: %d\n", (int)werr);
         abort();
     }
-    m->text_len = (uint32_t)pos;
+    if (out_len != NULL) *out_len = (uint32_t)pos;
     free(txt);
     return true;
+}
+
+static bool build_test_ikc(mock_ctx_t *m) {
+    const char *p0 = "Chapter One: Cross-Platform LVGL E-Ink Shell Test. "
+                     "The quick brown fox jumps over the lazy dog repeatedly to create "
+                     "enough lines for multi-page layout and anchor verification across "
+                     "font size, line gap, paragraph gap, and margin preset changes.";
+    const char *p1 = "Chapter Two: Prefetched Next Chapter Layout and Page Zero Prerender. "
+                     "Sphinx of black quartz judge my vow across multiple pages cleanly.";
+    return build_test_ikc_one(&m->ikc_grow, 100u, p0, &m->text_len)
+        && build_test_ikc_one(&m->ikc_grow_1, 101u, p1, NULL);
 }
 
 static bool mock_get_item(void *raw, uint32_t idx, ibr_list_item_t *out) {
@@ -168,6 +201,7 @@ static ikb_err_t mock_init(void **out_ctx, const ibr_host_t *host) {
     m->cover_bmp.stride = 24u;
 
     build_test_ikc(m);
+    m->ch1_missing          = true;
     m->rd_src.ctx           = m;
     m->rd_src.chapter_count = src_chapter_count;
     m->rd_src.chapter_meta  = src_chapter_meta;
@@ -183,6 +217,7 @@ static void mock_resume(void *raw)  { ((mock_ctx_t *)raw)->resume_count++; }
 static void mock_shutdown(void *raw) {
     mock_ctx_t *m = (mock_ctx_t *)raw;
     ikb_grow_io_free(&m->ikc_grow);
+    ikb_grow_io_free(&m->ikc_grow_1);
     free(m);
 }
 
@@ -295,6 +330,36 @@ static void on_haptic(void *ctx, lv_obj_t *obj) {
     (void)ctx;
     assert(obj != NULL);
     s_haptic_attach++;
+}
+
+static void assert_switch_row_centered(lv_obj_t *row, bool expect_on) {
+    assert(row != NULL);
+    lv_obj_update_layout(row);
+    /* First child of switch row is the pill track; its only child is the circular knob. */
+    lv_obj_t *track = lv_obj_get_child(row, 0);
+    assert(track != NULL);
+    assert(lv_obj_get_child_count(track) == 1u);
+    lv_obj_t *knob = lv_obj_get_child(track, 0);
+    assert(knob != NULL);
+
+    lv_area_t ta, ka;
+    lv_obj_get_coords(track, &ta);
+    lv_obj_get_coords(knob, &ka);
+
+    int32_t top_gap    = ka.y1 - ta.y1;
+    int32_t bottom_gap = ta.y2 - ka.y2;
+    int32_t left_gap   = ka.x1 - ta.x1;
+    int32_t right_gap  = ta.x2 - ka.x2;
+    assert(top_gap > 0 && bottom_gap > 0);
+    assert(top_gap == bottom_gap);
+    assert((ka.y1 + ka.y2) == (ta.y1 + ta.y2));
+    if (expect_on) {
+        assert(right_gap == top_gap);
+        assert(left_gap > right_gap);
+    } else {
+        assert(left_gap == top_gap);
+        assert(right_gap > left_gap);
+    }
 }
 
 static lv_obj_t *find_clickable_with_label(lv_obj_t *root, const char *needle) {
@@ -490,13 +555,16 @@ int main(void) {
     assert(ibr_lvgl_shell_handle_key(shell, IBR_KEY_PREV));
     assert(ibr_core_list_page(core) == 0u);
 
-    /* 4) Open Book -> Fullscreen Reader */
+    /* 4) Open Book -> Fullscreen Reader (immediate on-open prefetch for Chapter 1!) */
     assert(ibr_core_select_item(core, 0u) == IKB_OK);
     assert(ibr_lvgl_shell_sync(shell, true) == IKB_OK);
     lv_refr_now(disp);
     assert(ibr_core_in_reader(core));
     assert(m->open_count == 1u);
     assert(s_last_fs && !s_last_sb);
+    assert(ibr_core_reader_session(core)->cur.layout.page_count >= 3u);
+    assert(m->prefetch_calls == 1u);
+    assert(m->last_prefetch_idx == 1u && m->last_prefetch_uid == 101u);
 
     /* Turn pages and verify anchor preservation across rich typography prefs */
     assert(ibr_lvgl_shell_handle_key(shell, IBR_KEY_NEXT));
@@ -538,12 +606,31 @@ int main(void) {
     lv_refr_now(disp);
     assert(find_clickable_with_label(scr, "A+") != NULL);
 
-    /* Enter 更多排版与显示 sub-page, then Back returns to 排版 tab */
+    /* Enter 更多排版与显示 sub-page, verify ALL toggle knobs sit strictly on centerline
+     * in both ON and OFF states, and verify toggling prefetch_next OFF->ON retriggers prefetch! */
     lv_obj_t *typo_more = find_clickable_with_label(scr, "更多排版与显示");
     assert(typo_more != NULL);
     lv_obj_send_event(typo_more, LV_EVENT_CLICKED, NULL);
     lv_refr_now(disp);
-    assert(find_clickable_with_label(scr, "首行缩进") != NULL);
+    lv_obj_t *sw_indent   = find_clickable_with_label(scr, "首行缩进");
+    lv_obj_t *sw_prefetch = find_clickable_with_label(scr, "下一章预载");
+    assert(sw_indent != NULL && sw_prefetch != NULL);
+    assert_switch_row_centered(sw_indent, false);
+    assert_switch_row_centered(sw_prefetch, true);
+
+    uint32_t pref_before_toggle = m->prefetch_calls;
+    lv_obj_send_event(sw_prefetch, LV_EVENT_CLICKED, NULL); /* ON -> OFF */
+    lv_refr_now(disp);
+    sw_prefetch = find_clickable_with_label(scr, "下一章预载");
+    assert_switch_row_centered(sw_prefetch, false);
+    assert(m->prefetch_calls == pref_before_toggle);
+
+    lv_obj_send_event(sw_prefetch, LV_EVENT_CLICKED, NULL); /* OFF -> ON */
+    lv_refr_now(disp);
+    sw_prefetch = find_clickable_with_label(scr, "下一章预载");
+    assert_switch_row_centered(sw_prefetch, true);
+    assert(m->prefetch_calls == pref_before_toggle + 1u);
+
     assert(ibr_lvgl_shell_handle_back(shell));
     assert(ibr_lvgl_shell_is_menu_open(shell));
     lv_refr_now(disp);
@@ -556,10 +643,36 @@ int main(void) {
     lv_refr_now(disp);
     assert(find_clickable_with_label(scr, "同步云端进度") != NULL);
 
-    /* Back closes overlay first, second Back exits reader to shelf */
+    /* Back closes overlay first */
     assert(ibr_lvgl_shell_handle_back(shell));
     assert(!ibr_lvgl_shell_is_menu_open(shell));
     lv_refr_now(disp);
+
+    /* 5b) Turn to penultimate/last page of Chapter 0 while ch1 is still missing -> Stage-2 retry,
+     * then mark ch1 ready + notify_chapter_ready -> next_cache warm + page-0 prerender hit! */
+    const rd_session_t *rs = ibr_core_reader_session(core);
+    uint32_t pref_before_end = m->prefetch_calls;
+    while (rs->cur_page + 1u < rs->cur.layout.page_count) {
+        assert(ibr_lvgl_shell_handle_key(shell, IBR_KEY_NEXT));
+        lv_refr_now(disp);
+    }
+    assert(m->prefetch_calls == pref_before_end + 1u);
+
+    m->ch1_missing = false;
+    assert(m->host.notify_chapter_ready(m->host.host_ctx, m->doc_gen, 101u) == IKB_OK);
+    ibr_core_quiesce_prerender(core);
+    assert(rs->next_cache.valid && !rs->next_cache.missing && rs->next_cache.chapter_index == 1u);
+
+    ibr_core_stats_t st_before_ch1;
+    ibr_core_get_stats(core, &st_before_ch1);
+    assert(ibr_lvgl_shell_handle_key(shell, IBR_KEY_NEXT));
+    lv_refr_now(disp);
+    assert(rs->cur.chapter_index == 1u && rs->cur_page == 0u && !rs->cur.missing);
+    assert(rs->last_timings.open_us == 0u && rs->last_timings.read_us == 0u
+           && rs->last_timings.layout_us == 0u);
+    ibr_core_stats_t st_after_ch1;
+    ibr_core_get_stats(core, &st_after_ch1);
+    assert(st_after_ch1.prerender_hits > st_before_ch1.prerender_hits);
 
     /* 6) Standby suspend / resume */
     ibr_lvgl_shell_suspend(shell);

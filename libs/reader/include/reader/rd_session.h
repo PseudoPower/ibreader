@@ -89,6 +89,9 @@ ikb_err_t rd_session_goto_position(rd_session_t *s, const rd_position_t *pos);
 /* A failed reload leaves the current chapter intact. The source must allow
  * a second open of the same chapter until the old reader can be closed. */
 ikb_err_t rd_session_reload_chapter(rd_session_t *s);
+/* Warm next_cache for cur.chapter_index + 1 if already materialized locally.
+ * Never triggers on_missing_chapter and never stores a missing placeholder. */
+ikb_err_t rd_session_warm_next_chapter(rd_session_t *s);
 
 /* Relayout operations (read anchor_offset, NEVER overwrite anchor_offset!) */
 ikb_err_t rd_session_set_font_size(rd_session_t *s, uint16_t base_size_px);

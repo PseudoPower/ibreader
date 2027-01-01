@@ -449,6 +449,43 @@ ikb_err_t rd_session_reload_chapter(rd_session_t *s) {
     return IKB_OK;
 }
 
+ikb_err_t rd_session_warm_next_chapter(rd_session_t *s) {
+    if (s == NULL || !s->active || !s->keep_adjacent_layouts
+        || !s->cur.valid || s->cur.missing) {
+        return IKB_ERR_INVALID_ARG;
+    }
+    uint32_t next_idx = s->cur.chapter_index + 1u;
+    if (next_idx >= s->chapter_count) {
+        return IKB_ERR_NOT_FOUND;
+    }
+    if (s->next_cache.valid && !s->next_cache.missing
+        && s->next_cache.chapter_index == next_idx) {
+        return IKB_OK;
+    }
+    if (s->source.chapter_meta != NULL) {
+        rd_chapter_meta_t meta;
+        if (s->source.chapter_meta(s->source.ctx, next_idx, &meta) != IKB_OK
+            || meta.missing) {
+            return IKB_ERR_NOT_FOUND;
+        }
+    }
+
+    rd_chapter_slot_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    ikb_err_t err = load_chapter_into_slot(s, next_idx, &tmp);
+    if (err != IKB_OK) {
+        return err;
+    }
+    if (tmp.missing) {
+        free_chapter_slot(s, &tmp);
+        return IKB_ERR_NOT_FOUND;
+    }
+
+    free_chapter_slot(s, &s->next_cache);
+    move_chapter_slot(&s->next_cache, &tmp);
+    return IKB_OK;
+}
+
 /* -------------------------------------------------------------------------
  * Relayout operations: read s->anchor_offset, NEVER overwrite it! (§8.5)
  * ------------------------------------------------------------------------- */

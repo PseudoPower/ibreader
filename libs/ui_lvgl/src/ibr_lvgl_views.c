@@ -864,18 +864,21 @@ static void build_modal_progress_bar(ibr_lvgl_shell_t *sh, lv_obj_t *card,
                                      int32_t card_pad, int32_t inner_w,
                                      int32_t card_h, int32_t progress_permille) {
     int32_t pm    = (progress_permille > 1000) ? 1000 : progress_permille;
+    int32_t bw    = ibr_lv_sx(sh, 2);
     int32_t bar_h = ibr_lv_sy(sh, 24);
     int32_t bar_y = card_h - card_pad - bar_h;
     lv_obj_t *track = ibr_lv_make_box(card, card_pad, bar_y, inner_w, bar_h);
     lv_obj_set_style_bg_color(track, ibr_lv_bg(sh), 0);
     lv_obj_set_style_bg_opa(track, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(track, ibr_lv_sx(sh, 2), 0);
+    lv_obj_set_style_border_width(track, bw, 0);
     lv_obj_set_style_border_color(track, ibr_lv_fg(sh), 0);
     lv_obj_set_style_radius(track, ibr_lv_sx(sh, 6), 0);
 
-    int32_t fill_w = ((inner_w - 4) * pm) / 1000;
-    if (fill_w > 0) {
-        lv_obj_t *fill = ibr_lv_make_box(track, 2, 2, fill_w, bar_h - 4);
+    int32_t track_iw = (inner_w > 2 * bw) ? (inner_w - 2 * bw) : 0;
+    int32_t track_ih = (bar_h > 2 * bw) ? (bar_h - 2 * bw) : 0;
+    int32_t fill_w   = (track_iw * pm) / 1000;
+    if (fill_w > 0 && track_ih > 0) {
+        lv_obj_t *fill = ibr_lv_make_box(track, 0, 0, fill_w, track_ih);
         lv_obj_set_style_bg_color(fill, ibr_lv_fg(sh), 0);
         lv_obj_set_style_bg_opa(fill, LV_OPA_COVER, 0);
         lv_obj_set_style_radius(fill, ibr_lv_sx(sh, 4), 0);
@@ -1288,17 +1291,20 @@ static int32_t build_progress_summary_block(ibr_lvgl_shell_t *sh, lv_obj_t *shee
     lv_obj_set_pos(cl, pad, y);
     y += (int32_t)ibr_lv_font_body(sh)->line_height + ibr_lv_sy(sh, 18);
 
+    int32_t bw    = ibr_lv_sx(sh, 2);
     int32_t bar_h = ibr_lv_sy(sh, 16);
     lv_obj_t *track = ibr_lv_make_box(sheet, pad, y, cw, bar_h);
     lv_obj_set_style_bg_color(track, ibr_lv_bg(sh), 0);
     lv_obj_set_style_bg_opa(track, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(track, ibr_lv_sx(sh, 2), 0);
+    lv_obj_set_style_border_width(track, bw, 0);
     lv_obj_set_style_border_color(track, ibr_lv_fg(sh), 0);
     lv_obj_set_style_radius(track, ibr_lv_sx(sh, 6), 0);
-    int32_t pm = (pi->progress_permille > 1000u) ? 1000 : (int32_t)pi->progress_permille;
-    int32_t fw = ((cw - 4) * pm) / 1000;
-    if (fw > 0) {
-        lv_obj_t *fill = ibr_lv_make_box(track, 2, 2, fw, bar_h - 4);
+    int32_t pm       = (pi->progress_permille > 1000u) ? 1000 : (int32_t)pi->progress_permille;
+    int32_t track_iw = (cw > 2 * bw) ? (cw - 2 * bw) : 0;
+    int32_t track_ih = (bar_h > 2 * bw) ? (bar_h - 2 * bw) : 0;
+    int32_t fw       = (track_iw * pm) / 1000;
+    if (fw > 0 && track_ih > 0) {
+        lv_obj_t *fill = ibr_lv_make_box(track, 0, 0, fw, track_ih);
         lv_obj_set_style_bg_color(fill, ibr_lv_fg(sh), 0);
         lv_obj_set_style_bg_opa(fill, LV_OPA_COVER, 0);
         lv_obj_set_style_radius(fill, ibr_lv_sx(sh, 4), 0);
