@@ -505,6 +505,8 @@ static void shape_emit_footnotes_at(rd_shape_state_t *st,
             }
         }
 
+        int16_t from_x = 0;
+        int16_t to_x = 0;
         for (uint8_t k = 0u; k < n_cps; k++) {
             int16_t adv = (fn_face != NULL && fn_face->measure_advance != NULL)
                         ? fn_face->measure_advance(fn_face->ctx, marker_cps[k])
@@ -513,10 +515,17 @@ static void shape_emit_footnotes_at(rd_shape_state_t *st,
             int16_t eff_adv = 0;
             /* Entire footnote marker is indivisible & glued to preceding unit */
             shape_step_unit(st, (uint8_t)RD_UNIT_PUNCT, marker_cps[k], true, adv, false, &gx, &eff_adv);
+            if (k == 0u) {
+                from_x = gx;
+            }
+            to_x = (int16_t)(gx + eff_adv);
             if (st->emit && st->cb != NULL && st->cb->on_glyph != NULL && fn_face != NULL) {
                 int16_t by = shape_baseline_for_style(st, fn_flags);
                 st->cb->on_glyph(gx, by, eff_adv, marker_cps[k], fn_face, fn_flags, st->cb_ctx);
             }
+        }
+        if (st->emit && st->cb != NULL && st->cb->on_footnote != NULL) {
+            st->cb->on_footnote(fn_idx, from_x, st->line_baseline_y, (int16_t)(to_x - from_x), st->cb_ctx);
         }
     }
 }

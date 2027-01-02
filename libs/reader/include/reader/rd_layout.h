@@ -110,6 +110,10 @@ typedef struct {
      * justification added to a space. */
     void (*on_text)(uint32_t text_offset, uint32_t text_len, int16_t x,
                     int16_t baseline_y, int16_t advance, void *ctx);
+    /* Optional. Where the marker of a footnote stands, all of its glyphs
+     * together, called after they were drawn. */
+    void (*on_footnote)(uint16_t footnote_index, int16_t x, int16_t baseline_y,
+                        int16_t advance, void *ctx);
 } rd_shape_cb_t;
 
 ikb_err_t rd_shape_line(const rd_layout_t *layout, const rd_item_t *item,
