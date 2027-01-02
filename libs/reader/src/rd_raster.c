@@ -411,6 +411,7 @@ ikb_err_t rd_render_page_ex(const rd_layout_t *layout, uint32_t page_index,
     rd_shape_cb_t scb;
     scb.on_glyph        = render_shape_on_glyph;
     scb.on_inline_image = render_shape_on_inline_image;
+    scb.on_text         = NULL;
 
     rd_render_line_ctx_t rc;
     memset(&rc, 0, sizeof(rc));

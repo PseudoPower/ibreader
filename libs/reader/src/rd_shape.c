@@ -449,6 +449,13 @@ static void shape_step_unit(rd_shape_state_t *st,
     *out_eff_adv = (int16_t)eff_adv;
 }
 
+static void shape_tell_text(const rd_shape_state_t *st, uint32_t pos, uint32_t len,
+                            int32_t x, int32_t advance) {
+    if (st->emit && st->cb != NULL && st->cb->on_text != NULL) {
+        st->cb->on_text(pos, len, (int16_t)x, st->line_baseline_y, (int16_t)advance, st->cb_ctx);
+    }
+}
+
 static int16_t shape_baseline_for_style(const rd_shape_state_t *st, uint8_t style_flags) {
     int32_t by = (int32_t)st->line_baseline_y;
     if ((style_flags & (uint8_t)RD_STYLE_SUP) != 0u) {
@@ -605,6 +612,7 @@ static void shape_run_pass(rd_shape_state_t *st) {
             }
             int32_t tab_px = (int32_t)sp_w * 4;
             int32_t next_dx = ((st->cur_dx / tab_px) + 1) * tab_px;
+            shape_tell_text(st, pos, next_pos - pos, (int32_t)st->item->x + st->cur_dx, next_dx - st->cur_dx);
             st->cur_dx           = next_dx;
             st->has_prev_visible = true;
             st->prev_unit        = (uint8_t)RD_UNIT_TAB;
@@ -636,6 +644,7 @@ static void shape_run_pass(rd_shape_state_t *st) {
                             int16_t ix = 0;
                             int16_t eff_adv = 0;
                             shape_step_unit(st, (uint8_t)RD_UNIT_IMAGE, cp, false, (int16_t)dw, false, &ix, &eff_adv);
+                            shape_tell_text(st, pos, next_pos - pos, ix, eff_adv);
                             if (st->emit && st->cb != NULL && st->cb->on_inline_image != NULL) {
                                 int16_t iy = (int16_t)((int32_t)st->item->y + ((int32_t)st->line_h - (int32_t)dh) / 2);
                                 st->cb->on_inline_image(ix, iy, dw, dh, img_cursor, &img, is_alt, st->cb_ctx);
@@ -672,6 +681,7 @@ static void shape_run_pass(rd_shape_state_t *st) {
         int16_t gx = 0;
         int16_t eff_adv = 0;
         shape_step_unit(st, cur_unit, cp, false, adv, is_stretch_space, &gx, &eff_adv);
+        shape_tell_text(st, pos, next_pos - pos, gx, eff_adv);
 
         if (st->emit && st->cb != NULL && st->cb->on_glyph != NULL && face != NULL) {
             int16_t by = shape_baseline_for_style(st, style_flags);

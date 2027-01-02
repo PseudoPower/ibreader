@@ -104,6 +104,12 @@ typedef struct {
     void (*on_inline_image)(int16_t x, int16_t y, uint16_t draw_w, uint16_t draw_h,
                             uint16_t image_index, const ikb_image_info_t *info,
                             bool is_alt_placeholder, void *ctx);
+    /* Optional. Where a scalar of the chapter text stands, called before its
+     * on_glyph or on_inline_image, also for spaces and tabs. Footnote markers
+     * are not part of the text and are left out. advance includes what
+     * justification added to a space. */
+    void (*on_text)(uint32_t text_offset, uint32_t text_len, int16_t x,
+                    int16_t baseline_y, int16_t advance, void *ctx);
 } rd_shape_cb_t;
 
 ikb_err_t rd_shape_line(const rd_layout_t *layout, const rd_item_t *item,

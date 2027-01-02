@@ -152,6 +152,12 @@ typedef struct {
     uint16_t img_hs[16];
     bool     img_alts[16];
     uint16_t img_count;
+
+    uint32_t text_at[128];
+    uint32_t text_len[128];
+    int16_t  text_x[128];
+    int16_t  text_adv[128];
+    uint16_t text_count;
 } shape_record_t;
 
 static void rec_on_glyph(int16_t x, int16_t baseline_y, int16_t advance,
@@ -182,6 +188,19 @@ static void rec_on_inline_img(int16_t x, int16_t y, uint16_t draw_w, uint16_t dr
         r->img_hs[r->img_count]      = draw_h;
         r->img_alts[r->img_count]    = is_alt_placeholder;
         r->img_count++;
+    }
+}
+
+static void rec_on_text(uint32_t text_offset, uint32_t text_len, int16_t x,
+                        int16_t baseline_y, int16_t advance, void *ctx) {
+    (void)baseline_y;
+    shape_record_t *r = (shape_record_t *)ctx;
+    if (r->text_count < 128u) {
+        r->text_at[r->text_count]  = text_offset;
+        r->text_len[r->text_count] = text_len;
+        r->text_x[r->text_count]   = x;
+        r->text_adv[r->text_count] = advance;
+        r->text_count++;
     }
 }
 
@@ -338,7 +357,7 @@ static void test_western_wrap_and_soft_hyphen(void) {
     CHECK((l0->flags & RD_ITEM_FLAG_SOFT_HYPHEN) != 0u);
     CHECK(l0->w == 110);
 
-    rd_shape_cb_t scb = { rec_on_glyph, rec_on_inline_img };
+    rd_shape_cb_t scb = { rec_on_glyph, rec_on_inline_img, rec_on_text };
     shape_record_t rec;
     memset(&rec, 0, sizeof(rec));
     int16_t shaped_w = 0;
@@ -348,6 +367,15 @@ static void test_western_wrap_and_soft_hyphen(void) {
     CHECK(rec.count == 11u);
     CHECK(rec.cps[0] == 'a' && rec.cps[1] == 'b' && rec.cps[2] == 'c' && rec.cps[3] == 'd');
     CHECK(rec.cps[10] == '-');
+    /* Every drawn character has its place in the text, at the same x; the soft hyphen that
+     * is not drawn has none. */
+    CHECK(rec.text_count == 11u);
+    for (uint16_t i = 0u; i < rec.text_count; i++) {
+        CHECK(rec.text_x[i] == rec.xs[i] && rec.text_adv[i] == rec.advs[i]);
+        CHECK(rec.text_at[i] >= l0->text_offset && rec.text_at[i] + rec.text_len[i] <= l0->text_offset + l0->text_len);
+        CHECK(i == 0u || rec.text_at[i] >= rec.text_at[i - 1u] + rec.text_len[i - 1u]);
+    }
+    CHECK(rec.text_at[2] == l0->text_offset + 4u && rec.text_len[10] == 2u);
 
     /* Check hyphen break in Paragraph 2 ('-') and Paragraph 3 (U+2010) */
     bool saw_ascii_hyphen_end = false;
@@ -445,7 +473,7 @@ static void test_cjk_latin_gap_justify_and_lone_char(void) {
     CHECK((layout.items[1].flags & RD_ITEM_FLAG_JUSTIFY) == 0u);
 
     /* Verify shaped glyphs on justified line 0 end at exact x0 + 210 */
-    rd_shape_cb_t scb = { rec_on_glyph, rec_on_inline_img };
+    rd_shape_cb_t scb = { rec_on_glyph, rec_on_inline_img, rec_on_text };
     shape_record_t rec;
     memset(&rec, 0, sizeof(rec));
     CHECK(rd_shape_line(&layout, &layout.items[0], &font, &scb, &rec, NULL) == IKB_OK);
@@ -665,7 +693,7 @@ static void test_spans_headings_quotes_code_and_footnotes(void) {
     /* CODE_BLOCK tab stops: item[6] is "a\tb", item[7] is "\tc".
      * ASCII advance = 10 px -> 4-space tab stop = 40 px!
      * In BOTH "a\tb" and "\tc", 'b' and 'c' MUST start at exact dx = 40 px (x = 20 + 40 = 60)! */
-    rd_shape_cb_t scb = { rec_on_glyph, rec_on_inline_img };
+    rd_shape_cb_t scb = { rec_on_glyph, rec_on_inline_img, rec_on_text };
     shape_record_t r_code1, r_code2;
     memset(&r_code1, 0, sizeof(r_code1));
     memset(&r_code2, 0, sizeof(r_code2));
@@ -675,6 +703,8 @@ static void test_spans_headings_quotes_code_and_footnotes(void) {
     CHECK(r_code2.count == 1u && r_code2.cps[0] == 'c');
     CHECK(r_code1.xs[1] == 60);
     CHECK(r_code2.xs[0] == 60);
+    CHECK(r_code1.text_count == 3u && r_code1.text_x[1] == 30 && r_code1.text_adv[1] == 30);
+    CHECK(r_code2.text_count == 2u && r_code2.text_x[0] == 20 && r_code2.text_x[1] == 60);
 
     /* Innermost ALIGN=RIGHT wins over outer ALIGN=CENTER on item[8] ("右对齐行", 4*20=80 px -> x = 20 + 300 - 80 = 240)! */
     CHECK(layout.items[8].x == 240);
@@ -698,6 +728,7 @@ static void test_spans_headings_quotes_code_and_footnotes(void) {
         }
     }
     CHECK(saw_fn1 && saw_fn2 && saw_sup && saw_sub);
+    CHECK(r_inl.text_count == r_inl.count - 2u); /* without the two footnote markers */
 
     rd_page_footnote_t pnotes[4];
     uint16_t fn_cnt = rd_layout_page_footnotes(&layout, 0u, pnotes, 4u);
@@ -894,7 +925,7 @@ static void test_images_inline_fullpage_fault_and_antimoire(void) {
     CHECK(layout.page_count == 3u);
 
     /* Verify all 3 inline images appear on line 0 via rd_shape_line! */
-    rd_shape_cb_t scb = { rec_on_glyph, rec_on_inline_img };
+    rd_shape_cb_t scb = { rec_on_glyph, rec_on_inline_img, rec_on_text };
     shape_record_t rec;
     memset(&rec, 0, sizeof(rec));
     CHECK(rd_shape_line(&layout, &layout.items[0], &font, &scb, &rec, NULL) == IKB_OK);
@@ -1106,7 +1137,7 @@ static void test_text_verbatim_rules(void) {
     CHECK(layout.items[4].y - (layout.items[3].y + layout.items[3].h) == layout.eff_line_gap);
 
     /* Verify rd_shape_line emits ZERO default-ignorable glyphs on item[4] */
-    rd_shape_cb_t scb = { rec_on_glyph, rec_on_inline_img };
+    rd_shape_cb_t scb = { rec_on_glyph, rec_on_inline_img, rec_on_text };
     shape_record_t rec;
     memset(&rec, 0, sizeof(rec));
     CHECK(rd_shape_line(&layout, &layout.items[4], &font, &scb, &rec, NULL) == IKB_OK);
