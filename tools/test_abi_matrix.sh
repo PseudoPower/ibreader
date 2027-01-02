@@ -61,6 +61,22 @@ archive_and_build() {
         "-I$src_dir/libs/reader/include"
         "-I$INKBOOK_DIR/libs/ikb/include"
     )
+    if [ -d "$src_dir/libs/core/include" ]; then
+        inc_flags+=("-I$src_dir/libs/core/include")
+    fi
+    local link_libs=(
+        "$bld_dir/libibr_pal_posix.a"
+        "$bld_dir/libibr_ui.a"
+    )
+    if [ -f "$bld_dir/libibr_core.a" ]; then
+        link_libs+=("$bld_dir/libibr_core.a")
+    fi
+    link_libs+=(
+        "$bld_dir/libreader.a"
+        "$bld_dir/libreader_app_adapters.a"
+        "$bld_dir/inkbook/libikb_port.a"
+        "$bld_dir/inkbook/libikb.a"
+    )
     local san_flags=(
         -std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow
         -fsanitize=address,undefined -fno-omit-frame-pointer -g
@@ -69,12 +85,7 @@ archive_and_build() {
     # Compile independent host runner against THIS artifact's exact headers & libs
     "$CC_BIN" "${san_flags[@]}" "${inc_flags[@]}" \
         "$SCRIPT_DIR/abi_matrix_runner.c" \
-        "$bld_dir/libibr_pal_posix.a" \
-        "$bld_dir/libibr_ui.a" \
-        "$bld_dir/libreader.a" \
-        "$bld_dir/libreader_app_adapters.a" \
-        "$bld_dir/inkbook/libikb_port.a" \
-        "$bld_dir/inkbook/libikb.a" \
+        "${link_libs[@]}" \
         -pthread -lm -ldl \
         -o "$WORK_DIR/host_${name}"
 

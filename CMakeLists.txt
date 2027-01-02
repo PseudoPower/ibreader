@@ -3,43 +3,63 @@ cmake_minimum_required(VERSION 3.16)
 # ---------------------------------------------------------------------------
 # ESP-IDF component mode: compile pure C11 core libraries (libs/reader,
 # plus cross-platform libs/pal headers and libs/ui core). Depends on inkbook.
+# Set IBR_ESP_READER_ONLY=ON (or CONFIG_IBR_READER_ONLY=y) to compile only
+# libs/reader without libs/core, libs/ui, or optional LVGL attachment.
 # ---------------------------------------------------------------------------
 if(ESP_PLATFORM)
+    if(CMAKE_BUILD_EARLY_EXPANSION)
+        if(IBR_ESP_READER_ONLY OR CONFIG_IBR_READER_ONLY)
+            idf_component_register(REQUIRES inkbook)
+            return()
+        endif()
+    endif()
+
     file(GLOB IBR_READER_SRCS  "${CMAKE_CURRENT_SOURCE_DIR}/libs/reader/src/*.c")
-    file(GLOB IBR_CORE_SRCS    "${CMAKE_CURRENT_SOURCE_DIR}/libs/core/src/*.c")
-    file(GLOB IBR_UI_SRCS      "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui/src/*.c")
-    file(GLOB IBR_UI_LVGL_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui_lvgl/src/*.c")
-    idf_component_register(
-        SRCS
-            ${IBR_READER_SRCS}
-            ${IBR_CORE_SRCS}
-            ${IBR_UI_SRCS}
-        INCLUDE_DIRS
-            "libs/reader/include"
-            "libs/pal/include"
-            "libs/core/include"
-            "libs/ui/include"
-            "libs/ui_lvgl/include"
-        REQUIRES
-            inkbook
-    )
-    # Pass 2 only: automatically attach optional cross-platform LVGL 9.x shell
-    # whenever LVGL is present in the ESP-IDF project (lvgl__lvgl or lvgl).
-    if(NOT CMAKE_BUILD_EARLY_EXPANSION)
-        idf_build_get_property(_ibr_build_components BUILD_COMPONENTS)
-        set(_ibr_lvgl_comp "")
-        foreach(_lv_cand IN ITEMS lvgl__lvgl lvgl)
-            if("${_lv_cand}" IN_LIST _ibr_build_components)
-                set(_ibr_lvgl_comp "${_lv_cand}")
-                break()
-            endif()
-        endforeach()
-        if(_ibr_lvgl_comp)
-            idf_component_get_property(_ibr_lvgl_lib ${_ibr_lvgl_comp} COMPONENT_LIB)
-            if(_ibr_lvgl_lib)
-                target_sources(${COMPONENT_LIB} PRIVATE ${IBR_UI_LVGL_SRCS})
-                target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui_lvgl/src")
-                target_link_libraries(${COMPONENT_LIB} PUBLIC ${_ibr_lvgl_lib})
+    if(IBR_ESP_READER_ONLY OR CONFIG_IBR_READER_ONLY)
+        idf_component_register(
+            SRCS
+                ${IBR_READER_SRCS}
+            INCLUDE_DIRS
+                "libs/reader/include"
+            REQUIRES
+                inkbook
+        )
+    else()
+        file(GLOB IBR_CORE_SRCS    "${CMAKE_CURRENT_SOURCE_DIR}/libs/core/src/*.c")
+        file(GLOB IBR_UI_SRCS      "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui/src/*.c")
+        file(GLOB IBR_UI_LVGL_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui_lvgl/src/*.c")
+        idf_component_register(
+            SRCS
+                ${IBR_READER_SRCS}
+                ${IBR_CORE_SRCS}
+                ${IBR_UI_SRCS}
+            INCLUDE_DIRS
+                "libs/reader/include"
+                "libs/pal/include"
+                "libs/core/include"
+                "libs/ui/include"
+                "libs/ui_lvgl/include"
+            REQUIRES
+                inkbook
+        )
+        # Pass 2 only: automatically attach optional cross-platform LVGL 9.x shell
+        # whenever LVGL is present in the ESP-IDF project (lvgl__lvgl or lvgl).
+        if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+            idf_build_get_property(_ibr_build_components BUILD_COMPONENTS)
+            set(_ibr_lvgl_comp "")
+            foreach(_lv_cand IN ITEMS lvgl__lvgl lvgl)
+                if("${_lv_cand}" IN_LIST _ibr_build_components)
+                    set(_ibr_lvgl_comp "${_lv_cand}")
+                    break()
+                endif()
+            endforeach()
+            if(_ibr_lvgl_comp)
+                idf_component_get_property(_ibr_lvgl_lib ${_ibr_lvgl_comp} COMPONENT_LIB)
+                if(_ibr_lvgl_lib)
+                    target_sources(${COMPONENT_LIB} PRIVATE ${IBR_UI_LVGL_SRCS})
+                    target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/ui_lvgl/src")
+                    target_link_libraries(${COMPONENT_LIB} PUBLIC ${_ibr_lvgl_lib})
+                endif()
             endif()
         endif()
     endif()
@@ -112,6 +132,7 @@ add_library(reader STATIC
     libs/reader/src/rd_shape.c
     libs/reader/src/rd_layout.c
     libs/reader/src/rd_raster.c
+    libs/reader/src/rd_font_builtin.c
     libs/reader/src/rd_source_ikb.c
     libs/reader/src/rd_session.c
 )
@@ -182,7 +203,6 @@ find_package(Threads REQUIRED)
 find_library(IBR_MATH_LIB m)
 
 add_library(reader_app_adapters STATIC
-    apps/reader/font_builtin.c
     apps/reader/font_ttf.c
     apps/reader/image_stb.c
 )
